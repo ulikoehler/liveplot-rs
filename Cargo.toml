@@ -141,6 +141,11 @@ name = "fft_demo"
 path = "examples/fft_demo.rs"
 required-features = ["fft"]
 
+[[example]]
+name = "vector_fft"
+path = "examples/vector_fft.rs"
+required-features = ["fft"]
+
 # The example/demo workload is dominated by GUI and rendering code
 # (egui/epaint/emath/wgpu/vello + liveplot's own hot paths); in a pure debug
 # build they run ~5-10x slower and make the examples needlessly CPU-hungry.
