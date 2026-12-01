@@ -2632,7 +2632,6 @@ fn parity_fft_visibility_independence() {
         };
 
         let set_hidden = |bed: &mut TestBed, fft_scope: bool, hide: bool| {
-            let sig_id = sig_id;
             let pid = if fft_scope {
                 let fp = find_panel_mut::<FftPanel>(bed).unwrap();
                 let fs = fp.scope_ui.get_data_mut();

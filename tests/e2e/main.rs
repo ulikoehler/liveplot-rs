@@ -48,6 +48,7 @@ mod ui_controls3;
 mod ui_controls4;
 mod ui_menus;
 mod ui_thresholds;
+mod vector;
 #[cfg(feature = "volcano")]
 mod volcano_parity;
 #[cfg(feature = "volcano")]

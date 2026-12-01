@@ -133,6 +133,9 @@ pub struct TracesCollection {
     pending_styles: HashMap<String, (TraceLook, f64)>,
     /// Pending display aliases for traces that haven't been created yet.
     pending_display_names: HashMap<String, String>,
+    /// Declared vector/matrix trace groups. Elements are ordinary traces
+    /// named `base[i]` / `base[r,c]`; see [`crate::data::vector`].
+    pub vectors: crate::data::vector::VectorRegistry,
 }
 
 impl Default for TracesCollection {
@@ -148,6 +151,7 @@ impl Default for TracesCollection {
             id_to_name: HashMap::new(),
             pending_styles: HashMap::new(),
             pending_display_names: HashMap::new(),
+            vectors: crate::data::vector::VectorRegistry::default(),
         }
     }
 }
@@ -523,6 +527,12 @@ impl TracesCollection {
                                 tr.live_gen += 1;
                             }
                         }
+                    }
+                    PlotCommand::RegisterVector { base, shape, .. } => {
+                        self.vectors.declare(&base, shape);
+                    }
+                    PlotCommand::UnregisterVector { base } => {
+                        self.vectors.unregister(&TraceRef::new(base));
                     }
                 }
             }

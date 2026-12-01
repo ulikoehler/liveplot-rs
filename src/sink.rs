@@ -25,6 +25,18 @@ pub struct Trace {
     pub info: Option<String>,
 }
 
+/// Handle for a declared vector/matrix trace group.
+///
+/// Elements are ordinary traces named `base[i]` (vectors) or `base[r,c]`
+/// (row-major matrices) — usable anywhere a [`Trace`] is.
+#[derive(Debug, Clone)]
+pub struct VectorTrace {
+    pub base: String,
+    pub shape: crate::data::vector::VectorShape,
+    /// Element traces in declared order (row-major for matrices).
+    pub elements: Vec<Trace>,
+}
+
 /// Messages sent over the channel to drive the UI.
 pub enum PlotCommand {
     /// Register a new trace with a numeric ID and optional info string.
@@ -79,6 +91,20 @@ pub enum PlotCommand {
         trace_id: TraceId,
         points: Vec<PlotPoint>,
     },
+    /// Declare a vector or matrix trace group under `base`.
+    ///
+    /// Elements are ordinary traces named `base[i]` (vectors) or
+    /// `base[r,c]` (row-major matrices) and register through the normal
+    /// `RegisterTrace` path. Element-shaped names stay plain traces until
+    /// the group's shape is declared here.
+    RegisterVector {
+        base: String,
+        shape: crate::data::vector::VectorShape,
+        info: Option<String>,
+    },
+    /// Remove a previously declared vector/matrix group. Element traces
+    /// are kept and become ordinary traces again.
+    UnregisterVector { base: String },
 }
 
 /// Convenience sender for feeding points into the multi-trace plotter.
@@ -110,6 +136,112 @@ impl PlotSink {
             name,
             info: info_str,
         }
+    }
+
+    /// Declare a vector group `name[0..n)` and register every element.
+    ///
+    /// The returned [`VectorTrace`] lists the element traces in order —
+    /// use [`send_vector_point`](Self::send_vector_point) to feed a whole
+    /// vector sample at once.
+    pub fn create_vector_trace<S: Into<String>>(
+        &self,
+        name: S,
+        n: usize,
+        info: Option<S>,
+    ) -> VectorTrace {
+        self.create_shaped_vector(name, crate::data::vector::VectorShape::Vector(n), info)
+    }
+
+    /// Declare a matrix group `name[r,c]` (row-major) and register every
+    /// element.
+    pub fn create_matrix_trace<S: Into<String>>(
+        &self,
+        name: S,
+        rows: usize,
+        cols: usize,
+        info: Option<S>,
+    ) -> VectorTrace {
+        self.create_shaped_vector(
+            name,
+            crate::data::vector::VectorShape::Matrix { rows, cols },
+            info,
+        )
+    }
+
+    fn create_shaped_vector<S: Into<String>>(
+        &self,
+        name: S,
+        shape: crate::data::vector::VectorShape,
+        info: Option<S>,
+    ) -> VectorTrace {
+        let base = name.into();
+        let info_str = info.map(|s| s.into());
+        let _ = self.tx.send(PlotCommand::RegisterVector {
+            base: base.clone(),
+            shape,
+            info: info_str.clone(),
+        });
+        let elements = (0..shape.len())
+            .map(|k| {
+                self.create_trace(
+                    crate::data::vector::element_name_at(&base, shape, k).into_string(),
+                    info_str.clone(),
+                )
+            })
+            .collect();
+        VectorTrace {
+            base,
+            shape,
+            elements,
+        }
+    }
+
+    /// Declare a vector/matrix group without registering element traces —
+    /// for producers that stream element data under their own trace ids.
+    pub fn declare_vector<S: Into<String>>(
+        &self,
+        base: S,
+        shape: crate::data::vector::VectorShape,
+        info: Option<S>,
+    ) {
+        let _ = self.tx.send(PlotCommand::RegisterVector {
+            base: base.into(),
+            shape,
+            info: info.map(|s| s.into()),
+        });
+    }
+
+    /// Remove a vector/matrix group declaration. Element traces are kept
+    /// and become ordinary traces.
+    pub fn unregister_vector<S: Into<String>>(&self, base: S) {
+        let _ = self.tx.send(PlotCommand::UnregisterVector { base: base.into() });
+    }
+
+    /// Send one timestamped sample for a whole vector/matrix group.
+    ///
+    /// `values` is flat, row-major for matrices. Values beyond the declared
+    /// size are ignored; a shorter slice feeds only the leading elements
+    /// (debug builds assert on a mismatch).
+    pub fn send_vector_point(
+        &self,
+        vector: &VectorTrace,
+        t: f64,
+        values: &[f64],
+    ) -> Result<(), std::sync::mpsc::SendError<PlotCommand>> {
+        debug_assert_eq!(
+            values.len(),
+            vector.elements.len(),
+            "send_vector_point: {} values for declared size {}",
+            values.len(),
+            vector.elements.len()
+        );
+        for (el, &v) in vector.elements.iter().zip(values.iter()) {
+            self.tx.send(PlotCommand::Point {
+                trace_id: el.id,
+                point: PlotPoint { x: t, y: v },
+            })?;
+        }
+        Ok(())
     }
 
     /// Update the info string for an existing trace.
