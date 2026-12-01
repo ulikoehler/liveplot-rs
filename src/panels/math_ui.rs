@@ -171,7 +171,7 @@ impl Panel for MathPanel {
     fn update_data(&mut self, data: &mut LivePlotData<'_>) {
         if data.pending_requests.clear_math {
             for def in self.math_traces.iter_mut() {
-                for name in def.output_trace_names() {
+                for name in def.output_trace_names(&data.traces.vectors) {
                     data.traces.clear_trace(&name);
                 }
                 def.reset_runtime_state();
@@ -199,8 +199,17 @@ impl Panel for MathPanel {
             if inputs.is_empty() && matches!(def.kind, MathKind::Formula { .. }) {
                 needed.extend(data.traces.all_trace_names());
             }
-            needed.extend(inputs);
-            needed.extend(def.output_trace_names());
+            for name in inputs {
+                // A declared group base (`{pos}`) has no trace of its own —
+                // its element traces carry the data.
+                match data.traces.vectors.group(&name) {
+                    Some(g) => needed.extend(g.elements.iter().cloned()),
+                    None => {
+                        needed.insert(name);
+                    }
+                }
+            }
+            needed.extend(def.output_trace_names(&data.traces.vectors));
         }
 
         // ── Live data pass ───────────────────────────────────────────────
@@ -216,7 +225,7 @@ impl Panel for MathPanel {
         }
 
         for def in self.math_traces.iter_mut() {
-            let outs = def.compute_outputs(&self.sources);
+            let outs = def.compute_outputs(&self.sources, &data.traces.vectors);
             let formula = def.math_formula_string();
             for (name, out) in outs {
                 let tr = data.get_trace_or_new(&name);
@@ -224,12 +233,11 @@ impl Panel for MathPanel {
                 tr.info = formula.clone();
                 self.sources.insert(name, out);
             }
-            // Group-output vector ops declare their element group so the
-            // results group in the traces sidebar.
-            if let MathKind::VectorOp { op } = &def.kind {
-                if let Some(shape) = op.output_shape() {
-                    data.traces.vectors.declare(&def.name.0, shape);
-                }
+            // Group-output defs (vector ops, vector/matrix formulas)
+            // declare their element group so the results group in the
+            // traces sidebar.
+            if let Some(shape) = def.output_group_shape(&data.traces.vectors) {
+                data.traces.vectors.declare(&def.name.0, shape);
             }
         }
 
@@ -254,7 +262,7 @@ impl Panel for MathPanel {
         }
 
         for def in self.math_traces.iter_mut() {
-            let outs = def.compute_outputs(&self.snap_sources);
+            let outs = def.compute_outputs(&self.snap_sources, &data.traces.vectors);
             let formula = def.math_formula_string();
             for (name, out) in outs {
                 let tr = data.get_trace_or_new(&name);
@@ -373,10 +381,13 @@ impl Panel for MathPanel {
                             });
                             ctrl.emit_filtered(evt);
                         }
-                        for out_name in def.output_trace_names() {
+                        let had_group = def
+                            .output_group_shape(&data.traces.vectors)
+                            .is_some();
+                        for out_name in def.output_trace_names(&data.traces.vectors) {
                             data.remove_trace(&out_name);
                         }
-                        if matches!(def.kind, MathKind::VectorOp { .. }) {
+                        if had_group {
                             data.traces.vectors.unregister(&def.name);
                         }
                         self.math_traces.retain(|d| d.name != removing);
@@ -491,7 +502,12 @@ impl Panel for MathPanel {
             let duplicate_name = {
                 let same_as_editing = self.editing.as_deref() == Some(self.builder.name.as_str());
                 let exists_in_math = self.math_traces.iter().any(|d| d.name == self.builder.name);
-                let exists_in_data = data.traces.contains_key(&self.builder.name);
+                let exists_in_data = data.traces.contains_key(&self.builder.name)
+                    || data
+                        .traces
+                        .vectors
+                        .group(&self.builder.name)
+                        .is_some();
                 (exists_in_math || exists_in_data)
                     && !same_as_editing
                     && !self.builder.name.is_empty()
@@ -979,7 +995,10 @@ impl Panel for MathPanel {
                                 let unknown: Vec<String> = ast
                                     .referenced_traces()
                                     .into_iter()
-                                    .filter(|n| !data.traces.contains_key(n))
+                                    .filter(|n| {
+                                        !data.traces.contains_key(n)
+                                            && data.traces.vectors.group(n).is_none()
+                                    })
                                     .map(|n| n.0)
                                     .collect();
                                 if !unknown.is_empty() {
@@ -1285,16 +1304,22 @@ impl Panel for MathPanel {
                                     }
                                 }
 
-                                // A vector op whose outputs changed (kind
-                                // switch or rename) leaves stale `out[i]`
-                                // element traces and a group declaration —
-                                // remove what the new def won't reproduce.
+                                // A def whose outputs changed (kind
+                                // switch, rename, or a formula whose
+                                // inferred shape changed) leaves stale
+                                // `out[i]` element traces and a group
+                                // declaration — remove what the new def
+                                // won't reproduce.
                                 if let Some(i) = replace_idx {
                                     let old = &self.math_traces[i];
-                                    if matches!(old.kind, MathKind::VectorOp { .. }) {
-                                        let new_outs: std::collections::HashSet<TraceRef> =
-                                            tr.output_trace_names().into_iter().collect();
-                                        for n in old.output_trace_names() {
+                                    if old.output_group_shape(&data.traces.vectors).is_some()
+                                        || tr.output_group_shape(&data.traces.vectors).is_some()
+                                    {
+                                        let new_outs: std::collections::HashSet<TraceRef> = tr
+                                            .output_trace_names(&data.traces.vectors)
+                                            .into_iter()
+                                            .collect();
+                                        for n in old.output_trace_names(&data.traces.vectors) {
                                             if new_outs.contains(&n) {
                                                 data.traces.clear_trace(&n);
                                             } else {

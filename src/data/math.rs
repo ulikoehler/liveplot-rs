@@ -34,7 +34,7 @@ use serde::{Deserialize, Serialize};
 /// more explicit. The inner string must match a key present in the `sources` map
 /// passed to computation routines.
 use crate::data::traces::TraceRef;
-use crate::data::vector::{element_name_at, VectorShape};
+use crate::data::vector::{element_name_at, VectorRegistry, VectorShape};
 
 /// Parameters describing a biquad / low-order IIR filter in direct form I.
 ///
@@ -908,27 +908,243 @@ impl MathTrace {
     /// Trace names this def produces under its own name — one scalar
     /// output for regular kinds and scalar-output vector ops, or the
     /// `{name}[i]` / `{name}[r,c]` element list for group-output vector
-    /// ops.
-    pub fn output_trace_names(&self) -> Vec<TraceRef> {
+    /// ops and vector/matrix-valued formulas.
+    pub fn output_trace_names(&self, vectors: &VectorRegistry) -> Vec<TraceRef> {
+        match self.output_group_shape(vectors) {
+            Some(shape) => (0..shape.len())
+                .map(|k| element_name_at(&self.name.0, shape, k))
+                .collect(),
+            None => vec![self.name.clone()],
+        }
+    }
+
+    /// The declared output group shape this def produces, if any.
+    ///
+    /// Vector ops report their static output shape; formulas infer theirs
+    /// from the declared shapes of the groups they reference. `None` means
+    /// a single scalar output under `self.name`.
+    pub fn output_group_shape(&self, vectors: &VectorRegistry) -> Option<VectorShape> {
         match &self.kind {
-            MathKind::VectorOp { op } => op.output_names(&self.name),
-            _ => vec![self.name.clone()],
+            MathKind::VectorOp { op } => op.output_shape(),
+            MathKind::Formula { expr } => crate::data::expr::parse(expr)
+                .ok()
+                .and_then(|ast| {
+                    ast.infer_shape(&|n| vectors.group(n).map(|g| g.shape))
+                        .to_vector_shape()
+                }),
+            _ => None,
         }
     }
 
     /// Compute every output this def produces. For scalar kinds this is a
     /// single `(name, points)` pair (same as [`Self::compute_math_trace`]);
-    /// vector ops may produce several element outputs, each appending
-    /// incrementally from its previous output found in `sources`.
+    /// vector ops and vector/matrix-valued formulas produce several element
+    /// outputs, each appending incrementally from its previous output found
+    /// in `sources`.
     pub fn compute_outputs(
         &mut self,
         sources: &HashMap<TraceRef, Vec<[f64; 2]>>,
+        vectors: &VectorRegistry,
     ) -> Vec<(TraceRef, Vec<[f64; 2]>)> {
         if matches!(self.kind, MathKind::VectorOp { .. }) {
             self.compute_vector(sources)
+        } else if matches!(self.kind, MathKind::Formula { .. }) {
+            self.compute_formula_outputs(sources, vectors)
         } else {
             vec![(self.name.clone(), self.compute_math_trace(sources))]
         }
+    }
+
+    /// Formula evaluation with [`crate::data::expr::Value`] semantics:
+    /// references to declared group bases assemble vectors/matrices from
+    /// their element traces, so `{pos} * {vel}` is element-wise and
+    /// `dot({pos}, {vel})` yields a scalar.
+    ///
+    /// Scalar results land under `self.name`; vector/matrix results fan out
+    /// to `name[i]` / `name[r,c]` element traces (the shape comes from
+    /// [`Expr::infer_shape`], matching the names `output_trace_names`
+    /// reports). Each element resumes from its previous output in
+    /// `sources`, like [`Self::compute_vector`].
+    fn compute_formula_outputs(
+        &mut self,
+        sources: &HashMap<TraceRef, Vec<[f64; 2]>>,
+        vectors: &VectorRegistry,
+    ) -> Vec<(TraceRef, Vec<[f64; 2]>)> {
+        let MathKind::Formula { expr } = self.kind.clone() else {
+            return Vec::new();
+        };
+        let ast = match crate::data::expr::parse(&expr) {
+            Ok(ast) => ast,
+            // Invalid formulas produce no output; the panel surfaces the
+            // parse error while editing.
+            Err(_) => {
+                return vec![(
+                    self.name.clone(),
+                    sources.get(&self.name).cloned().unwrap_or_default(),
+                )];
+            }
+        };
+
+        let inferred = ast.infer_shape(&|n| vectors.group(n).map(|g| g.shape));
+        let out_shape = inferred
+            .to_vector_shape()
+            .unwrap_or(VectorShape::Vector(1));
+        let is_scalar_out = inferred.to_vector_shape().is_none();
+        let out_names: Vec<TraceRef> = if is_scalar_out {
+            vec![self.name.clone()]
+        } else {
+            (0..out_shape.len())
+                .map(|k| element_name_at(&self.name.0, out_shape, k))
+                .collect()
+        };
+        let mut outs: Vec<Vec<[f64; 2]>> = out_names
+            .iter()
+            .map(|n| sources.get(n).cloned().unwrap_or_default())
+            .collect();
+
+        // Union grid over referenced traces. Group bases expand to their
+        // element traces; with no references at all (pure f(t)), fall back
+        // to every source except this def's own outputs.
+        let refs = ast.referenced_traces();
+        let slices: Vec<&[[f64; 2]]> = if refs.is_empty() {
+            let s: Vec<_> = sources
+                .iter()
+                .filter(|(k, _)| {
+                    **k != self.name
+                        && crate::data::vector::parse_element_name(k.as_str())
+                            .is_none_or(|(b, _)| b != self.name.0)
+                })
+                .map(|(_, v)| v.as_slice())
+                .collect();
+            if s.is_empty() {
+                return out_names.into_iter().zip(outs).collect();
+            }
+            s
+        } else {
+            let s: Vec<_> = refs
+                .iter()
+                .flat_map(|r| {
+                    if let Some(g) = vectors.group(r) {
+                        g.elements
+                            .iter()
+                            .filter_map(|e| sources.get(e).map(|v| v.as_slice()))
+                            .collect::<Vec<_>>()
+                    } else {
+                        sources.get(r).map(|v| vec![v.as_slice()]).unwrap_or_default()
+                    }
+                })
+                .collect();
+            if s.is_empty() {
+                return out_names.into_iter().zip(outs).collect();
+            }
+            s
+        };
+        // Recompute from the earliest output tail so every element stays
+        // aligned even when one output ran ahead.
+        let after = outs
+            .iter()
+            .filter_map(|o| o.last().map(|p| p[0]))
+            .reduce(f64::min);
+        let grid = Self::union_times(&slices, after);
+
+        // `t` is either the absolute timestamp (mode Absolute) or seconds
+        // since `t_origin` (mode Resettable) — same convention as the
+        // scalar formula path in `compute_math_trace`.
+        let t_offset = match self.time_mode {
+            FormulaTimeMode::Absolute => 0.0,
+            FormulaTimeMode::Resettable => match self.t_origin {
+                Some(o) => o,
+                None => {
+                    let first = slices
+                        .iter()
+                        .filter_map(|s| s.first().map(|p| p[0]))
+                        .fold(f64::INFINITY, f64::min);
+                    let o = if first.is_finite() { first } else { 0.0 };
+                    self.t_origin = Some(o);
+                    o
+                }
+            },
+        };
+
+        let mut idx_map: HashMap<TraceRef, usize> = HashMap::new();
+        let hist = &mut self.hist_state;
+        for &t in &grid {
+            let v = ast.eval_value_ctx(
+                t - t_offset,
+                &mut |name: &TraceRef, t: f64| {
+                    // Declared group base → assemble the vector/matrix from
+                    // its element traces; missing elements become NaN so
+                    // only the affected elements gap out.
+                    if let Some(g) = vectors.group(name) {
+                        let vals: Vec<f64> = g
+                            .elements
+                            .iter()
+                            .map(|el| {
+                                sources
+                                    .get(el)
+                                    .and_then(|s| {
+                                        let idx =
+                                            idx_map.entry(el.clone()).or_insert(0);
+                                        Self::interpolate_value_at(
+                                            t,
+                                            s.as_slice(),
+                                            idx,
+                                        )
+                                    })
+                                    .unwrap_or(f64::NAN)
+                            })
+                            .collect();
+                        return Some(match g.shape {
+                            VectorShape::Vector(_) => {
+                                crate::data::expr::Value::Vector(vals)
+                            }
+                            VectorShape::Matrix { rows, cols } => {
+                                crate::data::expr::Value::Matrix {
+                                    rows,
+                                    cols,
+                                    data: vals,
+                                }
+                            }
+                        });
+                    }
+                    let src = sources.get(name)?;
+                    let idx = idx_map.entry(name.clone()).or_insert(0);
+                    Self::interpolate_value_at(t, src.as_slice(), idx)
+                        .map(crate::data::expr::Value::Scalar)
+                },
+                hist,
+            );
+            match v {
+                crate::data::expr::Value::Scalar(x) => {
+                    if is_scalar_out && x.is_finite() {
+                        let out = &mut outs[0];
+                        if out.last().is_none_or(|p| p[0] < t) {
+                            out.push([t, x]);
+                        }
+                    }
+                }
+                crate::data::expr::Value::Vector(vals) => {
+                    for (k, out) in outs.iter_mut().enumerate() {
+                        if let Some(&x) = vals.get(k) {
+                            if x.is_finite() && out.last().is_none_or(|p| p[0] < t) {
+                                out.push([t, x]);
+                            }
+                        }
+                    }
+                }
+                crate::data::expr::Value::Matrix { data, .. } => {
+                    for (k, out) in outs.iter_mut().enumerate() {
+                        if let Some(&x) = data.get(k) {
+                            if x.is_finite() && out.last().is_none_or(|p| p[0] < t) {
+                                out.push([t, x]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        out_names.into_iter().zip(outs).collect()
     }
 
     /// Stateless union-grid evaluation shared by all [`VectorOp`] kinds:

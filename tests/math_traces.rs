@@ -554,7 +554,7 @@ fn vector_elementwise_mul_produces_element_outputs() {
         ("b[0]", vec![[0.0, 10.0], [1.0, 20.0]]),
         ("b[1]", vec![[0.0, 30.0], [1.0, 50.0]]),
     ]);
-    let outs = trace.compute_outputs(&sources);
+    let outs = trace.compute_outputs(&sources, &liveplot::data::vector::VectorRegistry::default());
     assert_eq!(outs.len(), 2);
     assert_eq!(outs[0].0, TraceRef::new("prod[0]"));
     assert_eq!(outs[0].1, vec![[0.0, 20.0], [1.0, 80.0]]);
@@ -582,7 +582,7 @@ fn vector_dot_produces_scalar_output() {
         ("b[0]", vec![[0.0, 5.0], [1.0, 6.0]]),
         ("b[1]", vec![[0.0, 7.0], [1.0, 8.0]]),
     ]);
-    let outs = trace.compute_outputs(&sources);
+    let outs = trace.compute_outputs(&sources, &liveplot::data::vector::VectorRegistry::default());
     assert_eq!(outs.len(), 1);
     assert_eq!(outs[0].0, TraceRef::new("d"));
     assert_eq!(outs[0].1, vec![[0.0, 1.0 * 5.0 + 3.0 * 7.0], [1.0, 2.0 * 6.0 + 4.0 * 8.0]]);
@@ -606,7 +606,7 @@ fn vector_scalar_broadcast_multiplies_every_element() {
         ("v[1]", vec![[0.0, 4.0], [1.0, 5.0]]),
         ("gain", vec![[0.0, 10.0], [1.0, 0.5]]),
     ]);
-    let outs = trace.compute_outputs(&sources);
+    let outs = trace.compute_outputs(&sources, &liveplot::data::vector::VectorRegistry::default());
     assert_eq!(outs[0].1, vec![[0.0, 20.0], [1.0, 1.5]]);
     assert_eq!(outs[1].1, vec![[0.0, 40.0], [1.0, 2.5]]);
 }
@@ -623,7 +623,7 @@ fn vector_norm_and_cross() {
         },
     );
     let sources = vec3_sources("v", &[[0.0, 3.0, 4.0, 0.0]]);
-    let outs = norm.compute_outputs(&sources);
+    let outs = norm.compute_outputs(&sources, &liveplot::data::vector::VectorRegistry::default());
     assert_eq!(outs[0].1, vec![[0.0, 5.0]]);
 
     let mut cross = MathTrace::new(
@@ -641,7 +641,7 @@ fn vector_norm_and_cross() {
     for (k, row) in vec3_sources("y", &[[0.0, 0.0, 1.0, 0.0]]) {
         sources.insert(k, row);
     }
-    let outs = cross.compute_outputs(&sources);
+    let outs = cross.compute_outputs(&sources, &liveplot::data::vector::VectorRegistry::default());
     // x̂ × ŷ = ẑ
     assert_eq!(outs[0].1, vec![[0.0, 0.0]]);
     assert_eq!(outs[1].1, vec![[0.0, 0.0]]);
@@ -672,7 +672,7 @@ fn matrix_matmul_and_transpose() {
         ("B[1,0]", vec![[0.0, 7.0]]),
         ("B[1,1]", vec![[0.0, 8.0]]),
     ]);
-    let outs = mm.compute_outputs(&sources);
+    let outs = mm.compute_outputs(&sources, &liveplot::data::vector::VectorRegistry::default());
     assert_eq!(outs.len(), 4);
     assert_eq!(outs[0].0, TraceRef::new("m[0,0]"));
     assert_eq!(outs[0].1, vec![[0.0, 19.0]]);
@@ -689,7 +689,7 @@ fn matrix_matmul_and_transpose() {
             },
         },
     );
-    let outs = tr.compute_outputs(&sources);
+    let outs = tr.compute_outputs(&sources, &liveplot::data::vector::VectorRegistry::default());
     assert_eq!(outs[0].0, TraceRef::new("t[0,0]"));
     assert_eq!(outs[0].1, vec![[0.0, 1.0]]); // A[0,0]
     assert_eq!(outs[1].0, TraceRef::new("t[0,1]"));
@@ -712,7 +712,7 @@ fn vector_element_index_and_incremental() {
         },
     );
     let sources = make_sources(&[("v[1]", vec![[0.0, 7.0], [1.0, 8.0]])]);
-    let outs = trace.compute_outputs(&sources);
+    let outs = trace.compute_outputs(&sources, &liveplot::data::vector::VectorRegistry::default());
     assert_eq!(outs[0].0, TraceRef::new("pick"));
     assert_eq!(outs[0].1, vec![[0.0, 7.0], [1.0, 8.0]]);
 
@@ -723,7 +723,7 @@ fn vector_element_index_and_incremental() {
         .unwrap()
         .push([2.0, 9.0]);
     sources2.insert(TraceRef::new("pick"), outs[0].1.clone());
-    let outs2 = trace.compute_outputs(&sources2);
+    let outs2 = trace.compute_outputs(&sources2, &liveplot::data::vector::VectorRegistry::default());
     assert_eq!(outs2[0].1, vec![[0.0, 7.0], [1.0, 8.0], [2.0, 9.0]]);
 }
 
@@ -741,7 +741,7 @@ fn vector_shape_mismatch_is_error() {
         },
     );
     let sources = make_sources(&[("a[0]", vec![[0.0, 1.0]]), ("b[0]", vec![[0.0, 2.0]])]);
-    let outs = trace.compute_outputs(&sources);
+    let outs = trace.compute_outputs(&sources, &liveplot::data::vector::VectorRegistry::default());
     assert!(trace.compute_error.is_some());
     assert!(outs.iter().all(|(_, pts)| pts.is_empty()));
 }
@@ -766,7 +766,7 @@ fn vector_outputs_incrementally_append_per_element() {
         ("b[0]", vec![[0.0, 2.0]]),
         ("b[1]", vec![[0.0, 20.0]]),
     ]);
-    let outs1 = trace.compute_outputs(&sources);
+    let outs1 = trace.compute_outputs(&sources, &liveplot::data::vector::VectorRegistry::default());
     assert_eq!(outs1[0].1, vec![[0.0, 3.0]]);
 
     // Feed outputs back plus new input tail — elements keep history.
@@ -776,8 +776,263 @@ fn vector_outputs_incrementally_append_per_element() {
     for (n, pts) in &outs1 {
         sources2.insert(n.clone(), pts.clone());
     }
-    let outs2 = trace.compute_outputs(&sources2);
+    let outs2 = trace.compute_outputs(&sources2, &liveplot::data::vector::VectorRegistry::default());
     assert_eq!(outs2[0].1, vec![[0.0, 3.0], [1.0, 11.0]]);
     // prod[1] got no new input at t=1 → stays at its old tail.
     assert_eq!(outs2[1].1, vec![[0.0, 30.0]]);
+}
+
+// ── Formula vector/matrix outputs ──────────────────────────────────────────
+
+use liveplot::data::vector::VectorRegistry;
+
+fn declared_registry(groups: &[(&str, VectorShape)]) -> VectorRegistry {
+    let mut reg = VectorRegistry::default();
+    for (name, shape) in groups {
+        reg.declare(name, *shape);
+    }
+    reg
+}
+
+#[test]
+fn formula_vector_mul_is_elementwise() {
+    let mut trace = MathTrace::new(
+        TraceRef::new("prod"),
+        MathKind::Formula {
+            expr: "{a} * {b}".to_string(),
+        },
+    );
+    let reg = declared_registry(&[
+        ("a", VectorShape::Vector(2)),
+        ("b", VectorShape::Vector(2)),
+    ]);
+    let sources = make_sources(&[
+        ("a[0]", vec![[0.0, 2.0], [1.0, 4.0]]),
+        ("a[1]", vec![[0.0, 3.0], [1.0, 5.0]]),
+        ("b[0]", vec![[0.0, 10.0], [1.0, 20.0]]),
+        ("b[1]", vec![[0.0, 30.0], [1.0, 50.0]]),
+    ]);
+    let outs = trace.compute_outputs(&sources, &reg);
+    assert_eq!(outs.len(), 2);
+    assert_eq!(outs[0].0, TraceRef::new("prod[0]"));
+    assert_eq!(outs[0].1, vec![[0.0, 20.0], [1.0, 80.0]]);
+    assert_eq!(outs[1].0, TraceRef::new("prod[1]"));
+    assert_eq!(outs[1].1, vec![[0.0, 90.0], [1.0, 250.0]]);
+    // Output group shape matches what the sidebar will declare.
+    assert_eq!(
+        trace.output_group_shape(&reg),
+        Some(VectorShape::Vector(2))
+    );
+    assert_eq!(
+        trace.output_trace_names(&reg),
+        vec![TraceRef::new("prod[0]"), TraceRef::new("prod[1]")]
+    );
+}
+
+#[test]
+fn formula_scalar_broadcast_and_scalar_funcs() {
+    // {v} * 2 → element-wise; sqrt({v}) → element-wise; len({v}) → scalar.
+    let reg = declared_registry(&[("v", VectorShape::Vector(2))]);
+    let sources = make_sources(&[
+        ("v[0]", vec![[0.0, 4.0]]),
+        ("v[1]", vec![[0.0, 9.0]]),
+    ]);
+
+    let mut scaled = MathTrace::new(
+        TraceRef::new("s"),
+        MathKind::Formula {
+            expr: "{v} * 2".to_string(),
+        },
+    );
+    let outs = scaled.compute_outputs(&sources, &reg);
+    assert_eq!(outs[0].1, vec![[0.0, 8.0]]);
+    assert_eq!(outs[1].1, vec![[0.0, 18.0]]);
+
+    let mut root = MathTrace::new(
+        TraceRef::new("r"),
+        MathKind::Formula {
+            expr: "sqrt({v})".to_string(),
+        },
+    );
+    let outs = root.compute_outputs(&sources, &reg);
+    assert_eq!(outs[0].1, vec![[0.0, 2.0]]);
+    assert_eq!(outs[1].1, vec![[0.0, 3.0]]);
+
+    let mut len = MathTrace::new(
+        TraceRef::new("n"),
+        MathKind::Formula {
+            expr: "len({v})".to_string(),
+        },
+    );
+    let outs = len.compute_outputs(&sources, &reg);
+    assert_eq!(outs.len(), 1);
+    assert_eq!(outs[0].0, TraceRef::new("n"));
+    assert_eq!(outs[0].1, vec![[0.0, 2.0]]);
+}
+
+#[test]
+fn formula_vector_reduction_funcs() {
+    let reg = declared_registry(&[("v", VectorShape::Vector(3))]);
+    let sources = vec3_sources("v", &[[0.0, 1.0, 2.0, 2.0]]);
+
+    for (expr, expected) in [
+        ("dot({v}, {v})", 1.0 + 4.0 + 4.0),
+        ("norm({v})", (1.0 + 4.0 + 4.0_f64).sqrt()),
+        ("sum({v})", 5.0),
+        ("elem({v}, 1)", 2.0),
+    ] {
+        let mut trace = MathTrace::new(
+            TraceRef::new("out"),
+            MathKind::Formula {
+                expr: expr.to_string(),
+            },
+        );
+        let outs = trace.compute_outputs(&sources, &reg);
+        assert_eq!(outs.len(), 1, "{expr}");
+        assert_eq!(outs[0].0, TraceRef::new("out"), "{expr}");
+        assert_eq!(outs[0].1, vec![[0.0, expected]], "{expr}");
+    }
+}
+
+#[test]
+fn formula_cross_and_matmul() {
+    let reg = declared_registry(&[
+        ("x", VectorShape::Vector(3)),
+        ("y", VectorShape::Vector(3)),
+        ("A", VectorShape::Matrix { rows: 2, cols: 2 }),
+        ("B", VectorShape::Matrix { rows: 2, cols: 2 }),
+    ]);
+    let mut sources = vec3_sources("x", &[[0.0, 1.0, 0.0, 0.0]]);
+    for (k, row) in vec3_sources("y", &[[0.0, 0.0, 1.0, 0.0]]) {
+        sources.insert(k, row);
+    }
+    for (k, v) in [
+        ("A[0,0]", 1.0), ("A[0,1]", 2.0),
+        ("A[1,0]", 3.0), ("A[1,1]", 4.0),
+        ("B[0,0]", 5.0), ("B[0,1]", 6.0),
+        ("B[1,0]", 7.0), ("B[1,1]", 8.0),
+    ] {
+        sources.insert(TraceRef::new(k), vec![[0.0, v]]);
+    }
+
+    // x̂ × ŷ = ẑ → group output of 3 elements.
+    let mut cross = MathTrace::new(
+        TraceRef::new("c"),
+        MathKind::Formula {
+            expr: "cross({x}, {y})".to_string(),
+        },
+    );
+    let outs = cross.compute_outputs(&sources, &reg);
+    assert_eq!(outs.len(), 3);
+    assert_eq!(outs[0].0, TraceRef::new("c[0]"));
+    assert_eq!(outs[2].1, vec![[0.0, 1.0]]);
+
+    // A·B = [[19,22],[43,50]] → 2×2 matrix output `m[r,c]`.
+    let mut mm = MathTrace::new(
+        TraceRef::new("m"),
+        MathKind::Formula {
+            expr: "matmul({A}, {B})".to_string(),
+        },
+    );
+    let outs = mm.compute_outputs(&sources, &reg);
+    assert_eq!(outs.len(), 4);
+    assert_eq!(outs[0].0, TraceRef::new("m[0,0]"));
+    assert_eq!(outs[0].1, vec![[0.0, 19.0]]);
+    assert_eq!(outs[3].0, TraceRef::new("m[1,1]"));
+    assert_eq!(outs[3].1, vec![[0.0, 50.0]]);
+    assert_eq!(
+        mm.output_group_shape(&reg),
+        Some(VectorShape::Matrix { rows: 2, cols: 2 })
+    );
+}
+
+#[test]
+fn formula_transpose_and_scalar_formula_still_scalar() {
+    let reg = declared_registry(&[("A", VectorShape::Matrix { rows: 2, cols: 3 })]);
+    let mut sources = HashMap::new();
+    let vals = [
+        ("A[0,0]", 1.0), ("A[0,1]", 2.0), ("A[0,2]", 3.0),
+        ("A[1,0]", 4.0), ("A[1,1]", 5.0), ("A[1,2]", 6.0),
+    ];
+    for (k, v) in vals {
+        sources.insert(TraceRef::new(k), vec![[0.0, v]]);
+    }
+    sources.insert(TraceRef::new("t"), vec![[0.0, 1.0]]);
+
+    let mut tr = MathTrace::new(
+        TraceRef::new("at"),
+        MathKind::Formula {
+            expr: "transpose({A})".to_string(),
+        },
+    );
+    let outs = tr.compute_outputs(&sources, &reg);
+    assert_eq!(outs.len(), 6);
+    assert_eq!(outs[0].0, TraceRef::new("at[0,0]"));
+    assert_eq!(outs[0].1, vec![[0.0, 1.0]]);
+    // Transposed: at[0,1] = A[1,0] = 4
+    assert_eq!(outs[1].0, TraceRef::new("at[0,1]"));
+    assert_eq!(outs[1].1, vec![[0.0, 4.0]]);
+
+    // Ordinary scalar formula unaffected.
+    let mut scalar = MathTrace::new(
+        TraceRef::new("s"),
+        MathKind::Formula {
+            expr: "sin({t}) + 1".to_string(),
+        },
+    );
+    let outs = scalar.compute_outputs(&sources, &reg);
+    assert_eq!(outs.len(), 1);
+    assert_eq!(outs[0].0, TraceRef::new("s"));
+    assert_eq!(outs[0].1, vec![[0.0, 1.0 + 1.0_f64.sin()]]);
+}
+
+#[test]
+fn formula_vector_mismatch_produces_no_group() {
+    // {a} * {b} with different declared lengths → scalar NaN fallback.
+    let reg = declared_registry(&[
+        ("a", VectorShape::Vector(2)),
+        ("b", VectorShape::Vector(3)),
+    ]);
+    let mut trace = MathTrace::new(
+        TraceRef::new("bad"),
+        MathKind::Formula {
+            expr: "{a} * {b}".to_string(),
+        },
+    );
+    let sources = make_sources(&[
+        ("a[0]", vec![[0.0, 1.0]]),
+        ("b[0]", vec![[0.0, 2.0]]),
+    ]);
+    let outs = trace.compute_outputs(&sources, &reg);
+    assert_eq!(trace.output_group_shape(&reg), None);
+    assert!(outs.iter().all(|(_, pts)| pts.is_empty()));
+}
+
+#[test]
+fn formula_vector_outputs_resume_incrementally() {
+    let reg = declared_registry(&[("v", VectorShape::Vector(2))]);
+    let mut trace = MathTrace::new(
+        TraceRef::new("dbl"),
+        MathKind::Formula {
+            expr: "{v} * 2".to_string(),
+        },
+    );
+    let sources = make_sources(&[
+        ("v[0]", vec![[0.0, 1.0]]),
+        ("v[1]", vec![[0.0, 10.0]]),
+    ]);
+    let outs1 = trace.compute_outputs(&sources, &reg);
+    assert_eq!(outs1[0].1, vec![[0.0, 2.0]]);
+
+    // Grow inputs and feed previous element outputs back — only new
+    // timestamps append.
+    let mut sources2 = sources.clone();
+    sources2.get_mut(&TraceRef::new("v[0]")).unwrap().push([1.0, 5.0]);
+    sources2.get_mut(&TraceRef::new("v[1]")).unwrap().push([1.0, 20.0]);
+    for (n, pts) in &outs1 {
+        sources2.insert(n.clone(), pts.clone());
+    }
+    let outs2 = trace.compute_outputs(&sources2, &reg);
+    assert_eq!(outs2[0].1, vec![[0.0, 2.0], [1.0, 10.0]]);
+    assert_eq!(outs2[1].1, vec![[0.0, 20.0], [1.0, 40.0]]);
 }
