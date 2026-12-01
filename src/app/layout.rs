@@ -608,6 +608,35 @@ impl LivePlotPanel {
                     .map(crate::persistence::FftPanelStateSerde::from_panel)
             });
 
+        // Declared vector/matrix groups + collapsed sidebar groups.
+        let vectors_ser: Vec<crate::persistence::VectorGroupSerde> = self
+            .traces_data
+            .vectors
+            .groups()
+            .map(|g| crate::persistence::VectorGroupSerde {
+                base: g.base.0.clone(),
+                shape: g.shape,
+            })
+            .collect();
+        let collapsed_vector_groups: Vec<String> = self
+            .left_side_panels
+            .iter()
+            .chain(self.right_side_panels.iter())
+            .chain(self.bottom_panels.iter())
+            .chain(self.detached_panels.iter())
+            .chain(self.empty_panels.iter())
+            .find_map(|panel| {
+                let any: &dyn Panel = &**panel;
+                any.downcast_ref::<crate::panels::traces_ui::TracesPanel>()
+                    .map(|tp| {
+                        tp.collapsed_groups
+                            .iter()
+                            .map(|t| t.0.clone())
+                            .collect()
+                    })
+            })
+            .unwrap_or_default();
+
         crate::persistence::AppStateSerde {
             window_size: None,
             window_pos: None,
@@ -620,6 +649,8 @@ impl LivePlotPanel {
             triggers: triggers_ser,
             math_traces: math_traces_ser,
             measurements,
+            vectors: vectors_ser,
+            collapsed_vector_groups,
             next_scope_idx: Some(self.liveplot_panel.next_scope_idx()),
             custom_color_schemes: self
                 .left_side_panels
@@ -733,6 +764,14 @@ impl LivePlotPanel {
             apply_panel_state(p);
         }
 
+        // Restore declared vector/matrix groups. Math panels re-declare
+        // their own output groups every frame, so replacing the registry
+        // with the snapshot is safe and keeps undo/redo consistent.
+        self.traces_data.vectors.clear();
+        for g in &loaded.vectors {
+            self.traces_data.vectors.declare(&g.base, g.shape);
+        }
+
         // Apply traces styles (uses pending_styles for traces not yet created).
         crate::persistence::apply_trace_styles(&loaded.traces_style, |name, look, off, alias| {
             self.traces_data.set_pending_style(name, look, off);
@@ -789,6 +828,26 @@ impl LivePlotPanel {
         for mt in &loaded.math_traces {
             if let Some(trace) = self.traces_data.get_trace_mut(&mt.name) {
                 trace.info = mt.math_formula_string();
+            }
+        }
+
+        // Restore collapsed vector/matrix group rows in the traces sidebar.
+        for p in self
+            .left_side_panels
+            .iter_mut()
+            .chain(self.right_side_panels.iter_mut())
+            .chain(self.bottom_panels.iter_mut())
+            .chain(self.detached_panels.iter_mut())
+            .chain(self.empty_panels.iter_mut())
+        {
+            let any: &mut dyn Panel = &mut **p;
+            if let Some(tp) = any.downcast_mut::<crate::panels::traces_ui::TracesPanel>() {
+                tp.collapsed_groups = loaded
+                    .collapsed_vector_groups
+                    .iter()
+                    .map(|s| TraceRef(s.clone()))
+                    .collect();
+                break;
             }
         }
 

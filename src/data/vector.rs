@@ -128,7 +128,7 @@ impl VectorGroup {
 ///
 /// Lives on [`TracesCollection`](crate::data::traces::TracesCollection) so
 /// element bookkeeping follows trace lifetimes.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct VectorRegistry {
     groups: HashMap<TraceRef, VectorGroup>,
     /// Reverse index: canonical element name → base name.
@@ -159,6 +159,12 @@ impl VectorRegistry {
                 self.element_to_base.remove(el);
             }
         }
+    }
+
+    /// Drop every declaration (element traces stay ordinary traces).
+    pub fn clear(&mut self) {
+        self.groups.clear();
+        self.element_to_base.clear();
     }
 
     /// The group declared under `base`, if any.

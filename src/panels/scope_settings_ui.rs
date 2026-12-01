@@ -1609,6 +1609,31 @@ impl ScopeSettingsUiPanel {
                     .min(ui.available_width());
                 self.last_time_scope_width.insert(scope.id, target_w);
 
+                // Auto-pair declared vector/matrix group elements:
+                // x[i] × y[i] for consecutive groups in this scope.
+                let auto_pairable = {
+                    let mut bases: Vec<&TraceRef> = Vec::new();
+                    for name in &scope.trace_order {
+                        if let Some(g) = traces_collection.vectors.group_of(name) {
+                            if !bases.contains(&&g.base) {
+                                bases.push(&g.base);
+                            }
+                        }
+                    }
+                    bases.len() >= 2
+                };
+                if auto_pairable
+                    && ui
+                        .button("Auto-pair vectors")
+                        .on_hover_text(
+                            "Pair x[i] × y[i] for declared vector/matrix groups in this scope",
+                        )
+                        .clicked()
+                {
+                    scope.auto_pair_vector_elements(traces_collection);
+                    scope_changed = true;
+                }
+
                 // Merged pair list: one row per XY pair; reorder and multi-drag
                 // move whole pairs (members + pair look travel together).
                 let mut open_editor_idx = usize::MAX;

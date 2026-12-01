@@ -27,6 +27,119 @@ pub struct LegendEntryData {
     /// Color of the swatch. `Color32::TRANSPARENT` renders with the default
     /// text color, mirroring egui_plot's color-conflict fallback.
     pub color: Color32,
+    /// For vector/matrix group header rows: the item ids of every element
+    /// trace the row controls. Empty for ordinary entries. A group row is
+    /// checked only when *all* members are visible; unchecking hides every
+    /// member.
+    pub member_ids: Vec<egui_plot::ItemId>,
+}
+
+/// Fold declared vector/matrix group elements into single legend rows.
+///
+/// For every declared group with ≥2 element entries in `entries`, the
+/// member rows are replaced by one header row (`base (n)`) inserted at the
+/// position of the first member. The header's `member_ids` drive bulk
+/// hide/show in [`render_scope_legend`]. Groups with fewer than two
+/// members present are left untouched so single elements keep their own
+/// row.
+pub fn group_vector_legend_entries(
+    entries: &mut Vec<LegendEntryData>,
+    vectors: &crate::data::vector::VectorRegistry,
+) {
+    use std::collections::{HashMap, HashSet};
+
+    // entry index → declaring group base (only canonical element entries
+    // match — element item ids are `trace_item_id(name)`).
+    let mut base_of: Vec<Option<crate::data::traces::TraceRef>> =
+        Vec::with_capacity(entries.len());
+    let mut any = false;
+    for e in entries.iter() {
+        let mut found = None;
+        for g in vectors.groups() {
+            for el in &g.elements {
+                if e.id == trace_item_id(el) {
+                    found = Some(g.base.clone());
+                    break;
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        if found.is_some() {
+            any = true;
+        }
+        base_of.push(found);
+    }
+    if !any {
+        return;
+    }
+    let mut member_ids: HashMap<crate::data::traces::TraceRef, Vec<egui_plot::ItemId>> =
+        HashMap::new();
+    for (e, b) in entries.iter().zip(&base_of) {
+        if let Some(b) = b {
+            member_ids.entry(b.clone()).or_default().push(e.id);
+        }
+    }
+    member_ids.retain(|_, v| v.len() >= 2);
+    if member_ids.is_empty() {
+        return;
+    }
+    let mut out = Vec::with_capacity(entries.len());
+    let mut emitted: HashSet<crate::data::traces::TraceRef> = HashSet::new();
+    for (e, b) in entries.drain(..).zip(base_of) {
+        match b {
+            Some(base) if member_ids.contains_key(&base) => {
+                if emitted.insert(base.clone()) {
+                    let ids = member_ids[&base].clone();
+                    out.push(LegendEntryData {
+                        id: egui_plot::ItemId::new(("liveplot_vec_group", &base.0)),
+                        label: format!("{} ({})", base.0, ids.len()),
+                        color: e.color,
+                        member_ids: ids,
+                    });
+                }
+                // Member rows are dropped — the header replaces them.
+            }
+            _ => out.push(e),
+        }
+    }
+    *entries = out;
+}
+
+/// Item ids a legend entry controls — the member ids for group rows,
+/// otherwise just the entry's own id.
+pub fn entry_item_ids(entry: &LegendEntryData) -> Vec<egui_plot::ItemId> {
+    if entry.member_ids.is_empty() {
+        vec![entry.id]
+    } else {
+        entry.member_ids.clone()
+    }
+}
+
+/// Right-click isolate: hide every legend entry except `hovered_id`, or
+/// clear `hidden` entirely when only that entry is currently visible.
+/// Group rows hide/show all of their member ids.
+pub fn isolate_legend_entry<S: std::hash::BuildHasher>(
+    entries: &[LegendEntryData],
+    hovered_id: egui_plot::ItemId,
+    hidden: &mut std::collections::HashSet<egui_plot::ItemId, S>,
+) {
+    let hovered_idx = entries.iter().position(|e| e.id == hovered_id);
+    let is_isolated = entries.iter().enumerate().all(|(i, e)| {
+        Some(i) == hovered_idx
+            || entry_item_ids(e)
+                .iter()
+                .all(|id| hidden.contains(id))
+    });
+    hidden.clear();
+    if !is_isolated {
+        for (i, e) in entries.iter().enumerate() {
+            if Some(i) != hovered_idx {
+                hidden.extend(entry_item_ids(e));
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -146,7 +259,17 @@ pub fn render_scope_legend(
     let max_height = (legend_rect.height() - 16.0).max(24.0);
     let max_width = (legend_rect.width() * 0.75).max(40.0);
 
-    let mut checked: Vec<bool> = entries.iter().map(|e| !is_hidden(&e.id)).collect();
+    // Group rows are checked only while every member id is visible.
+    let mut checked: Vec<bool> = entries
+        .iter()
+        .map(|e| {
+            if e.member_ids.is_empty() {
+                !is_hidden(&e.id)
+            } else {
+                e.member_ids.iter().all(|id| !is_hidden(id))
+            }
+        })
+        .collect();
     let mut result = ScopeLegendResult::default();
 
     // Same look as egui_plot's LegendWidget (alpha background, window stroke).
@@ -239,10 +362,21 @@ pub fn render_scope_legend(
     });
     result.rect = Some(frame_resp.response.rect);
 
+    // Unchecked group rows hide every member; member entries themselves
+    // were folded into the header by `group_vector_legend_entries`, so no
+    // per-member row competes with the bulk state.
     result.hidden_items = entries
         .iter()
         .zip(checked.iter())
-        .filter_map(|(e, c)| (!*c).then_some(e.id))
+        .flat_map(|(e, c)| {
+            if *c {
+                Vec::new()
+            } else if e.member_ids.is_empty() {
+                vec![e.id]
+            } else {
+                e.member_ids.clone()
+            }
+        })
         .collect();
     Some(result)
 }
@@ -307,4 +441,92 @@ fn legend_entry_ui(
     painter.galley(text_position, galley, visuals.text_color());
 
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::vector::{VectorRegistry, VectorShape};
+
+    fn entry(name: &str) -> LegendEntryData {
+        LegendEntryData {
+            id: trace_item_id(&TraceRef::new(name)),
+            label: name.to_string(),
+            color: Color32::WHITE,
+            member_ids: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn group_rows_fold_elements_into_header() {
+        let mut vectors = VectorRegistry::default();
+        vectors.declare("pos", VectorShape::Vector(3));
+        vectors.declare("m", VectorShape::Matrix { rows: 2, cols: 2 });
+
+        let mut entries = vec![
+            entry("plain"),
+            entry("pos[0]"),
+            entry("pos[1]"),
+            entry("pos[2]"),
+            entry("m[0,0]"),
+            entry("m[0,1]"),
+            entry("m[1,0]"),
+            entry("m[1,1]"),
+            entry("other"),
+        ];
+        group_vector_legend_entries(&mut entries, &vectors);
+
+        let labels: Vec<&str> = entries.iter().map(|e| e.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "plain",
+                "pos (3)",
+                "m (4)",
+                "other",
+            ]
+        );
+        assert_eq!(entries[1].member_ids.len(), 3);
+        assert_eq!(entries[2].member_ids.len(), 4);
+        // Group ids are synthetic — member hiding flows through member_ids.
+        assert!(entries[1].member_ids.contains(&trace_item_id(&TraceRef::new("pos[0]"))));
+    }
+
+    #[test]
+    fn group_rows_skip_single_member_and_xy_pairs() {
+        let mut vectors = VectorRegistry::default();
+        vectors.declare("solo", VectorShape::Vector(3));
+        // Only one element has an entry → no header.
+        let mut entries = vec![entry("plain"), entry("solo[0]")];
+        group_vector_legend_entries(&mut entries, &vectors);
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().all(|e| e.member_ids.is_empty()));
+
+        // Undeclared names and pair ids never fold.
+        let vectors = VectorRegistry::default();
+        let mut entries = vec![entry("a[0]"), entry("a[1]")];
+        group_vector_legend_entries(&mut entries, &vectors);
+        assert_eq!(entries.len(), 2);
+    }
+
+    #[test]
+    fn isolate_toggles_group_members() {
+        let mut vectors = VectorRegistry::default();
+        vectors.declare("pos", VectorShape::Vector(2));
+        let mut entries = vec![entry("plain"), entry("pos[0]"), entry("pos[1]")];
+        group_vector_legend_entries(&mut entries, &vectors);
+        assert_eq!(entries.len(), 2);
+        let group_id = entries[1].id;
+
+        let mut hidden = std::collections::HashSet::new();
+        // Isolate the group → plain's id hidden, members visible.
+        isolate_legend_entry(&entries, group_id, &mut hidden);
+        assert!(hidden.contains(&trace_item_id(&TraceRef::new("plain"))));
+        assert!(!hidden.contains(&trace_item_id(&TraceRef::new("pos[0]"))));
+        assert!(!hidden.contains(&trace_item_id(&TraceRef::new("pos[1]"))));
+
+        // Isolate again → everything cleared.
+        isolate_legend_entry(&entries, group_id, &mut hidden);
+        assert!(hidden.is_empty());
+    }
 }

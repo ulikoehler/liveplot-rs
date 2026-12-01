@@ -260,6 +260,7 @@ impl Panel for TriggersPanel {
                 id: crate::panels::scope_legend::trigger_item_id(&trig.name),
                 label,
                 color: trig.look.color,
+                member_ids: Vec::new(),
             });
         }
     }

@@ -458,6 +458,93 @@ impl ScopeData {
         self.xy_pairs = rebuilt;
     }
 
+    /// Auto-pair declared vector/matrix group elements into XY pairs:
+    /// `x[i] × y[i]` for consecutive declared groups present in this scope.
+    ///
+    /// Bases are taken in order of first appearance in `trace_order` and
+    /// paired two-by-two; elements pair by *declared index* (not list
+    /// position), so missing elements simply produce no pair. Existing
+    /// pairs that don't involve an auto-paired member are preserved.
+    /// Returns the number of pairs created.
+    pub fn auto_pair_vector_elements(&mut self, traces: &TracesCollection) -> usize {
+        if self.scope_type != ScopeType::XYScope {
+            return 0;
+        }
+        // Collect declared-group elements in trace_order, grouped by base.
+        let mut bases: Vec<TraceRef> = Vec::new();
+        let mut members: HashMap<TraceRef, Vec<TraceRef>> = HashMap::new();
+        for name in &self.trace_order {
+            let Some(g) = traces.vectors.group_of(name) else {
+                continue;
+            };
+            if !bases.contains(&g.base) {
+                bases.push(g.base.clone());
+            }
+            members
+                .entry(g.base.clone())
+                .or_default()
+                .push(name.clone());
+        }
+        if bases.len() < 2 {
+            return 0;
+        }
+        // Pair consecutive bases; elements pair by declared flat index.
+        let mut paired: HashSet<TraceRef> = HashSet::new();
+        let mut new_pairs: Vec<(Option<TraceRef>, Option<TraceRef>, TraceLook)> = Vec::new();
+        let mut i = 0usize;
+        while i + 1 < bases.len() {
+            let (xb, yb) = (&bases[i], &bases[i + 1]);
+            // index → element name on both sides; pairs emit in index order.
+            let x_by_idx: HashMap<usize, &TraceRef> = members[xb]
+                .iter()
+                .filter_map(|e| traces.vectors.element_index(e).map(|k| (k, e)))
+                .collect();
+            let y_by_idx: HashMap<usize, &TraceRef> = members[yb]
+                .iter()
+                .filter_map(|e| traces.vectors.element_index(e).map(|k| (k, e)))
+                .collect();
+            let mut idxs: Vec<usize> = x_by_idx
+                .keys()
+                .filter(|k| y_by_idx.contains_key(*k))
+                .copied()
+                .collect();
+            idxs.sort_unstable();
+            for xi in idxs {
+                let xe = x_by_idx[&xi];
+                let ye = y_by_idx[&xi];
+                let look = traces
+                    .get_trace(xe)
+                    .map(|t| t.look.clone())
+                    .unwrap_or_default();
+                new_pairs.push((Some((*xe).clone()), Some((*ye).clone()), look));
+                paired.insert((*xe).clone());
+                paired.insert((*ye).clone());
+            }
+            i += 2;
+        }
+        if new_pairs.is_empty() {
+            return 0;
+        }
+        // Drop existing pairs touching an auto-paired member (they're being
+        // re-paired); keep everything else.
+        let mut kept: Vec<(Option<TraceRef>, Option<TraceRef>, TraceLook)> = self
+            .xy_pairs
+            .iter()
+            .filter(|(x, y, _)| {
+                let touches = |t: &Option<TraceRef>| {
+                    t.as_ref().is_some_and(|t| paired.contains(t))
+                };
+                !touches(x) && !touches(y)
+            })
+            .cloned()
+            .collect();
+        let new_pairs_len = new_pairs.len();
+        kept.extend(new_pairs);
+        self.xy_pairs = kept;
+        self.rebuild_trace_order_from_xy_pairs();
+        new_pairs_len
+    }
+
     /// Rebuild the flat `trace_order` from `xy_pairs` (paired traces first,
     /// then any leftovers), used when switching an XY scope back to a time
     /// scope.

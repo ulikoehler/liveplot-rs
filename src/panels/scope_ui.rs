@@ -1323,6 +1323,7 @@ impl ScopePanel {
                     id: pair_id,
                     label: legend_label.clone(),
                     color: pair_look.color,
+                    member_ids: Vec::new(),
                 });
                 if pair_look.highlight_newest_point && pair_look.visible {
                     let last = *joined.last().unwrap();
@@ -1351,6 +1352,7 @@ impl ScopePanel {
                     id: crate::panels::scope_legend::trace_item_id(name),
                     label: legend_label.clone(),
                     color: tr.look.color,
+                    member_ids: Vec::new(),
                 });
                 if tr.look.highlight_newest_point && tr.look.visible {
                     if let Some(p) = traces
@@ -1440,6 +1442,11 @@ impl ScopePanel {
             }
         }
 
+        // Fold declared vector/matrix elements into group header rows.
+        crate::panels::scope_legend::group_vector_legend_entries(
+            &mut legend_entries,
+            &traces.vectors,
+        );
         self.data.legend_entry_count = legend_entries.len();
         // Legend overlay (same Area + PlotMemory channel as egui path).
         // Suppression mirrors the egui path: force-hide + thresholds
@@ -1490,20 +1497,8 @@ impl ScopePanel {
             // re-show everything when already isolated (same as egui).
             if let Some(hovered_id) = self.legend_hovered_item {
                 if ui.input(|i| i.pointer.secondary_clicked()) && resp.contains_pointer() {
-                    let all_ids: Vec<egui_plot::ItemId> =
-                        legend_entries.iter().map(|e| e.id).collect();
                     let hidden = &mut self.data.legend_hidden_items;
-                    let is_isolated = all_ids
-                        .iter()
-                        .all(|id| *id == hovered_id || hidden.contains(id));
-                    hidden.clear();
-                    if !is_isolated {
-                        for id in &all_ids {
-                            if *id != hovered_id {
-                                hidden.insert(*id);
-                            }
-                        }
-                    }
+                    crate::panels::scope_legend::isolate_legend_entry(&legend_entries, hovered_id, hidden);
                     // Mirror into PlotMemory when present (hybrid use).
                     if let Some(mut mem) = egui_plot::PlotMemory::load(ui.ctx(), plot_id) {
                         mem.hidden_items.clear();
@@ -1894,6 +1889,7 @@ impl ScopePanel {
                         id: pair_id,
                         label: legend_label.clone(),
                         color: pair_look.color,
+                        member_ids: Vec::new(),
                     });
 
                     if let Some(hov) = &traces.hover_trace {
@@ -2069,6 +2065,7 @@ impl ScopePanel {
                             id: crate::panels::scope_legend::trace_item_id(name),
                             label: legend_label.clone(),
                             color: base_color,
+                            member_ids: Vec::new(),
                         });
                         let line = Line::new(name.clone(), pts_vec)
                             .color(Color32::from_rgba_unmultiplied(
@@ -2178,6 +2175,7 @@ impl ScopePanel {
                         id: crate::panels::scope_legend::trace_item_id(name),
                         label: legend_label.clone(),
                         color: base_color,
+                        member_ids: Vec::new(),
                     });
                     if !volcano_ok {
                         plot_ui.line(line);
@@ -2266,6 +2264,11 @@ impl ScopePanel {
             }
         }
         self.record_plot_geometry(&plot_resp);
+        // Fold declared vector/matrix elements into group header rows.
+        crate::panels::scope_legend::group_vector_legend_entries(
+            &mut legend_entries,
+            &traces.vectors,
+        );
         self.data.legend_entry_count = legend_entries.len();
 
         // Custom scrollable legend overlay — egui_plot's built-in legend has no
@@ -2302,24 +2305,11 @@ impl ScopePanel {
                     if ui.input(|i| i.pointer.secondary_clicked())
                         && plot_resp.response.contains_pointer()
                     {
-                        // All legend entry ids (canonical — independent of the
-                        // displayed label).
-                        let all_ids: Vec<egui_plot::ItemId> =
-                            legend_entries.iter().map(|e| e.id).collect();
-
-                        // If all others are already hidden, show all; otherwise isolate
-                        let is_isolated = all_ids
-                            .iter()
-                            .all(|id| *id == hovered_id || mem.hidden_items.contains(id));
-
-                        mem.hidden_items.clear();
-                        if !is_isolated {
-                            for id in &all_ids {
-                                if *id != hovered_id {
-                                    mem.hidden_items.insert(*id);
-                                }
-                            }
-                        }
+                        crate::panels::scope_legend::isolate_legend_entry(
+                            &legend_entries,
+                            hovered_id,
+                            &mut mem.hidden_items,
+                        );
                         mem.store(ui.ctx(), plot_id);
                     }
                 }

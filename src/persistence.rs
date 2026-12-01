@@ -16,6 +16,7 @@ use crate::data::thresholds::{ThresholdDef, ThresholdKind};
 use crate::data::trace_look::{RenderMode, TraceLook};
 use crate::data::traces::TraceRef;
 use crate::data::triggers::{Trigger, TriggerSlope};
+use crate::data::vector::VectorShape;
 use crate::panels::color_scheme_ui::NamedCustomScheme;
 
 fn default_axis_value_decimals() -> usize {
@@ -815,6 +816,19 @@ pub struct AppStateSerde {
     /// Maximum age of data points in seconds (0 = disabled).
     #[serde(default = "default_max_age_secs")]
     pub max_age_secs: f64,
+    /// Declared vector/matrix trace groups (base name + shape).
+    #[serde(default)]
+    pub vectors: Vec<VectorGroupSerde>,
+    /// Collapsed vector/matrix group rows in the traces sidebar.
+    #[serde(default)]
+    pub collapsed_vector_groups: Vec<String>,
+}
+
+/// Serializable version of a declared vector/matrix group.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VectorGroupSerde {
+    pub base: String,
+    pub shape: VectorShape,
 }
 
 fn default_max_points() -> usize {
@@ -902,6 +916,8 @@ impl Default for AppStateSerde {
             fft_panel: None,
             max_points: default_max_points(),
             max_age_secs: default_max_age_secs(),
+            vectors: Vec::new(),
+            collapsed_vector_groups: Vec::new(),
         }
     }
 }

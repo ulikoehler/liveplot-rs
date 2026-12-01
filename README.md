@@ -30,6 +30,15 @@ Display multiple named traces in a single plot with a shared X-axis. A legend ap
 
 You can set a global Y-axis unit label and optionally enable a log10 Y scale. When log scale is enabled, each trace is transformed as `log10(value + offset)`; non-positive samples are omitted from the plot. Per-trace Y offsets can be adjusted in the Traces dialog.
 
+#### Vector and matrix traces
+
+Traces can be grouped into vectors and matrices. Elements are ordinary traces named `name[i]` (vectors) or `name[r,c]` (row-major matrices); declaring a group via `PlotSink::create_vector_trace(name, n, info)` / `create_matrix_trace(name, rows, cols, info)` (which return a `VectorTrace` handle for `send_vector_point(&vector, t, values)`), `declare_vector`, or `PlotCommand::RegisterVector` makes the Traces sidebar show a collapsible group header with bulk style/visibility controls.
+
+- **Auto-split**: select one or more vector groups in the Traces sidebar and use *Split…* to fan the elements out across scopes — tabs or a grid — so scope *i* shows element *i* of every selected vector.
+- **XY auto-pair**: in an XY scope, *Auto-pair vectors* pairs consecutive declared groups element-wise (`x[i]` × `y[i]`).
+- **Math**: the Math panel supports vector/matrix operands — element-wise ops with scalar broadcast, `dot`, `cross`, `norm`, `matmul`, `transpose`, `elem`, `sum`, and `len` — and formulas produce vector/matrix outputs (e.g. `{pos} * {vel}` is element-wise; `dot({a},{b})` is a scalar). Shape mismatches are reported as errors.
+- Group rows also appear in scope legends (one toggle hides/shows all elements) and FFT results inherit the grouping.
+
 #### Rolling time window and point cap
 
 Control the visible time span (seconds) and limit the number of points kept per trace to manage memory and performance for long-running sessions.

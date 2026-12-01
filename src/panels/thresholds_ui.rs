@@ -305,6 +305,7 @@ impl Panel for ThresholdsPanel {
                 id: crate::panels::scope_legend::threshold_item_id(&def.name),
                 label,
                 color: def.look.color,
+                member_ids: Vec::new(),
             });
         }
     }

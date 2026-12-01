@@ -903,6 +903,7 @@ impl Panel for MeasurementPanel {
                 id: crate::panels::scope_legend::measurement_item_id(&m.name),
                 label: m.name.clone(),
                 color: Color32::TRANSPARENT,
+                member_ids: Vec::new(),
             });
         }
         for marker in &self.markers {
@@ -913,6 +914,7 @@ impl Panel for MeasurementPanel {
                 id: crate::panels::scope_legend::marker_item_id(&marker.name),
                 label: marker.name.clone(),
                 color: marker.color,
+                member_ids: Vec::new(),
             });
         }
     }

@@ -335,3 +335,107 @@ fn split_layout_serde_shape() {
     );
     assert_eq!(rows.len(), 2); // 4 elements → 2×2
 }
+
+#[test]
+fn auto_pair_vector_elements_pairs_by_declared_index() {
+    use liveplot::data::scope::ScopeType;
+
+    let mut traces = TracesCollection::default();
+    traces.vectors.declare("x", VectorShape::Vector(3));
+    traces.vectors.declare("y", VectorShape::Vector(3));
+    for base in ["x", "y"] {
+        for i in 0..3 {
+            traces.get_trace_or_new(&TraceRef::new(format!("{base}[{i}]")));
+        }
+    }
+    let mut scope = ScopeData::default();
+    scope.scope_type = ScopeType::XYScope;
+    // Deliberately interleaved order — pairing must follow declared index.
+    scope.trace_order = vec![
+        TraceRef::new("x[0]"),
+        TraceRef::new("x[2]"),
+        TraceRef::new("y[0]"),
+        TraceRef::new("y[1]"),
+        TraceRef::new("y[2]"),
+        TraceRef::new("x[1]"),
+    ];
+
+    let n = scope.auto_pair_vector_elements(&traces);
+    assert_eq!(n, 3);
+    let pairs: Vec<(String, String)> = scope
+        .xy_pairs
+        .iter()
+        .map(|(x, y, _)| (x.as_ref().unwrap().0.clone(), y.as_ref().unwrap().0.clone()))
+        .collect();
+    assert_eq!(
+        pairs,
+        vec![
+            ("x[0]".to_string(), "y[0]".to_string()),
+            ("x[1]".to_string(), "y[1]".to_string()),
+            ("x[2]".to_string(), "y[2]".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn auto_pair_ignores_undeclared_and_single_group() {
+    use liveplot::data::scope::ScopeType;
+
+    let mut traces = TracesCollection::default();
+    traces.vectors.declare("x", VectorShape::Vector(2));
+    for i in 0..2 {
+        traces.get_trace_or_new(&TraceRef::new(format!("x[{i}]")));
+    }
+    traces.get_trace_or_new(&TraceRef::new("plain"));
+
+    // Only one declared group → nothing to pair.
+    let mut scope = ScopeData::default();
+    scope.scope_type = ScopeType::XYScope;
+    scope.trace_order = vec![
+        TraceRef::new("x[0]"),
+        TraceRef::new("x[1]"),
+        TraceRef::new("plain"),
+    ];
+    assert_eq!(scope.auto_pair_vector_elements(&traces), 0);
+    assert!(scope.xy_pairs.is_empty());
+
+    // Time scopes never auto-pair.
+    let mut scope = ScopeData::default();
+    scope.trace_order = vec![TraceRef::new("x[0]"), TraceRef::new("x[1]")];
+    assert_eq!(scope.auto_pair_vector_elements(&traces), 0);
+}
+
+#[test]
+fn vector_groups_serde_roundtrip() {
+    use liveplot::persistence::{state_from_json, state_to_json, AppStateSerde};
+
+    let mut state = AppStateSerde::default();
+    state.vectors = vec![
+        liveplot::persistence::VectorGroupSerde {
+            base: "pos".to_string(),
+            shape: VectorShape::Vector(7),
+        },
+        liveplot::persistence::VectorGroupSerde {
+            base: "m".to_string(),
+            shape: VectorShape::Matrix { rows: 2, cols: 3 },
+        },
+    ];
+    state.collapsed_vector_groups = vec!["pos".to_string()];
+
+    let json = state_to_json(&state).unwrap();
+    let back = state_from_json(&json).unwrap();
+    assert_eq!(back.vectors.len(), 2);
+    assert_eq!(back.vectors[0].base, "pos");
+    assert_eq!(back.vectors[0].shape, VectorShape::Vector(7));
+    assert_eq!(
+        back.vectors[1].shape,
+        VectorShape::Matrix { rows: 2, cols: 3 }
+    );
+    assert_eq!(back.collapsed_vector_groups, vec!["pos".to_string()]);
+
+    // Old saves without the fields still load.
+    let legacy = r#"{"panels":[],"traces_style":[],"thresholds":[],"triggers":[]}"#;
+    let back = state_from_json(legacy).unwrap();
+    assert!(back.vectors.is_empty());
+    assert!(back.collapsed_vector_groups.is_empty());
+}

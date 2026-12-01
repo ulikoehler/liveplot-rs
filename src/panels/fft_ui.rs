@@ -278,6 +278,9 @@ impl Panel for FftPanel {
             h
         };
         let mut tmp_traces = TracesCollection::default();
+        // Carry vector/matrix declarations over so the FFT scope's legend
+        // folds element spectra into group rows like the source scopes.
+        tmp_traces.vectors = data.traces.vectors.clone();
         for (name, td) in self.fft_data.fft_traces.iter() {
             let out_td = tmp_traces.get_trace_or_new(name);
             out_td.look = td.look.clone();
