@@ -4,9 +4,9 @@ use crate::data::{data::LivePlotData, traces::TraceRef};
 use eframe::egui;
 use egui::{Id, Ui};
 use egui_material_icons::icons::{
-    ICON_ADD, ICON_CLOSE, ICON_DELETE_SWEEP, ICON_DRAG_INDICATOR, ICON_EXPAND_LESS,
-    ICON_EXPAND_MORE, ICON_PALETTE, ICON_STYLE, ICON_TRENDING_UP, ICON_VISIBILITY,
-    ICON_VISIBILITY_OFF,
+    ICON_ADD, ICON_CALL_SPLIT, ICON_CLOSE, ICON_DELETE_SWEEP, ICON_DRAG_INDICATOR,
+    ICON_EXPAND_LESS, ICON_EXPAND_MORE, ICON_PALETTE, ICON_STYLE, ICON_TRENDING_UP,
+    ICON_VISIBILITY, ICON_VISIBILITY_OFF,
 };
 use egui_table::{HeaderRow as EgHeaderRow, Table, TableDelegate};
 
@@ -35,12 +35,22 @@ pub struct TracesPanel {
     group_look_scratch: Option<crate::data::trace_look::TraceLook>,
     /// Collapsed vector/matrix group bases (default: expanded).
     pub collapsed_groups: std::collections::HashSet<TraceRef>,
+    /// Open "split to scopes" dialog state (`None` = closed).
+    split_dialog: Option<SplitDialogState>,
     pub hover_trace: Option<Vec<TraceRef>>,
     pub dragging_trace: Option<DragPayload>,
     /// Ctrl/Shift multi-selection shared between the table and scope lists.
     pub selection: TraceSelection,
 
     scope_settings_ui: ScopeSettingsUiPanel,
+}
+
+/// State of the floating "Split vector scopes" dialog.
+struct SplitDialogState {
+    /// Bases selected for splitting (scope *i* gets element *i* of each).
+    bases: Vec<TraceRef>,
+    layout: crate::data::data::SplitLayout,
+    remove_from_original: bool,
 }
 
 impl Default for TracesPanel {
@@ -52,6 +62,7 @@ impl Default for TracesPanel {
             look_editor_group: None,
             group_look_scratch: None,
             collapsed_groups: std::collections::HashSet::new(),
+            split_dialog: None,
             hover_trace: None,
             dragging_trace: None,
             selection: TraceSelection::default(),
@@ -407,6 +418,7 @@ impl Panel for TracesPanel {
                 /// after the table where `scope_data` is reachable.
                 enum GroupAction {
                     SetHidden { elements: Vec<TraceRef>, hide: bool },
+                    RequestSplit { base: TraceRef },
                 }
 
                 struct TracesDelegate<'a> {
@@ -646,6 +658,20 @@ impl Panel for TracesPanel {
                                             .clicked()
                                         {
                                             *self.look_group_toggle = Some(base.clone());
+                                        }
+                                        if ui
+                                            .add(
+                                                egui::Label::new(ICON_CALL_SPLIT.codepoint)
+                                                    .sense(egui::Sense::click()),
+                                            )
+                                            .on_hover_text(
+                                                "Split elements into per-element scopes…",
+                                            )
+                                            .clicked()
+                                        {
+                                            self.group_actions.push(GroupAction::RequestSplit {
+                                                base: base.clone(),
+                                            });
                                         }
                                     });
                                 }
@@ -934,8 +960,85 @@ impl Panel for TracesPanel {
                             GroupAction::SetHidden { elements, hide } => {
                                 Self::set_group_hidden(ui.ctx(), data, &elements, hide);
                             }
+                            GroupAction::RequestSplit { base } => {
+                                self.split_dialog = Some(SplitDialogState {
+                                    bases: vec![base],
+                                    layout: crate::data::data::SplitLayout::Tabs,
+                                    remove_from_original: false,
+                                });
+                            }
                         }
                     }
+                }
+
+                // Floating "Split vector scopes" dialog.
+                let mut split_request: Option<crate::data::data::SplitVectorRequest> = None;
+                let mut dialog_open = self.split_dialog.is_some();
+                if let Some(dlg) = self.split_dialog.as_mut() {
+                    let all_bases: Vec<TraceRef> = data
+                        .traces
+                        .vectors
+                        .groups()
+                        .map(|g| g.base.clone())
+                        .collect();
+                    egui::Window::new("Split vector scopes")
+                        .collapsible(false)
+                        .resizable(false)
+                        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                        .show(ui.ctx(), |ui| {
+                            ui.label("Scope i gets element i of each selected group:");
+                            for base in &all_bases {
+                                let mut checked = dlg.bases.contains(base);
+                                if ui.checkbox(&mut checked, base.as_str()).changed() {
+                                    if checked {
+                                        dlg.bases.push(base.clone());
+                                    } else {
+                                        dlg.bases.retain(|b| b != base);
+                                    }
+                                }
+                            }
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                ui.label("Layout:");
+                                ui.radio_value(
+                                    &mut dlg.layout,
+                                    crate::data::data::SplitLayout::Tabs,
+                                    "Tabs",
+                                );
+                                ui.radio_value(
+                                    &mut dlg.layout,
+                                    crate::data::data::SplitLayout::Grid,
+                                    "Grid",
+                                );
+                            });
+                            ui.checkbox(
+                                &mut dlg.remove_from_original,
+                                "Remove elements from existing scopes",
+                            );
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add_enabled(!dlg.bases.is_empty(), egui::Button::new("Split"))
+                                    .clicked()
+                                {
+                                    split_request = Some(crate::data::data::SplitVectorRequest {
+                                        bases: dlg.bases.clone(),
+                                        layout: dlg.layout,
+                                        remove_from_original: dlg.remove_from_original,
+                                    });
+                                }
+                                if ui.button("Cancel").clicked() {
+                                    dialog_open = false;
+                                }
+                            });
+                        });
+                }
+                if let Some(req) = split_request {
+                    data.pending_requests.split_vector = Some(req);
+                    dialog_open = false;
+                }
+                if !dialog_open {
+                    self.split_dialog = None;
                 }
 
                 // Drag preview for drags originating from the main traces list.

@@ -26,6 +26,25 @@ pub struct ScreenshotRequest {
     pub path: Option<PathBuf>,
 }
 
+/// How the per-element scopes of a vector split are arranged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SplitLayout {
+    /// Each element scope is a tab in a shared tab bar.
+    Tabs,
+    /// Element scopes are arranged in a grid.
+    Grid,
+}
+
+/// Request to split declared vector/matrix groups into per-element
+/// scopes — scope *i* holds element *i* of each selected group.
+#[derive(Clone, Debug)]
+pub struct SplitVectorRequest {
+    pub bases: Vec<TraceRef>,
+    pub layout: SplitLayout,
+    /// Drop the split element traces from all pre-existing scopes.
+    pub remove_from_original: bool,
+}
+
 #[derive(Default)]
 pub struct LivePlotRequests {
     pub save_state: Option<std::path::PathBuf>,
@@ -33,6 +52,7 @@ pub struct LivePlotRequests {
     pub screenshot: Option<ScreenshotRequest>,
     pub add_scope: bool,
     pub remove_scope: Option<usize>,
+    pub split_vector: Option<SplitVectorRequest>,
     pub clear_math: bool,
     pub clear_measurements: bool,
     pub clear_markers: bool,

@@ -169,11 +169,13 @@ impl TracesCollection {
 
     /// Return `true` when a trace with this name is expected to be created
     /// soon — a pending style was registered before creation (e.g. from a
-    /// restored session state).  Used to keep restored scope trace orders
+    /// restored session state), or it is a declared-but-not-yet-arrived
+    /// element of a vector/matrix group.  Used to keep scope trace orders
     /// alive until the trace actually arrives.
     pub fn is_pending(&self, name: &TraceRef) -> bool {
         self.pending_styles.contains_key(name.as_str())
             || self.pending_display_names.contains_key(name.as_str())
+            || self.vectors.is_element(name)
     }
 
     /// Drop any pending style for the given trace name.  Use this when a

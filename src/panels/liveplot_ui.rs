@@ -321,6 +321,148 @@ impl LiveplotPanel {
         new_scope_id
     }
 
+    /// Split declared vector/matrix groups into per-element scopes:
+    /// scope *i* holds element *i* of every group in `bases` (missing
+    /// elements are skipped).  The new scopes are placed under one shared
+    /// `Tabs` or `Grid` container appended to the root, and — when
+    /// `remove_from_original` is set — the split elements are removed
+    /// from all pre-existing scopes.
+    ///
+    /// Returns the new scope ids.
+    pub fn split_vector_groups(
+        &mut self,
+        bases: &[crate::data::traces::TraceRef],
+        layout: crate::data::data::SplitLayout,
+        remove_from_original: bool,
+        traces: &TracesCollection,
+    ) -> Vec<usize> {
+        let groups: Vec<&crate::data::vector::VectorGroup> = bases
+            .iter()
+            .filter_map(|b| traces.vectors.group(b))
+            .collect();
+        if groups.is_empty() {
+            return Vec::new();
+        }
+        let n = groups.iter().map(|g| g.elements.len()).max().unwrap_or(0);
+        if n == 0 {
+            return Vec::new();
+        }
+        let single = groups.len() == 1;
+
+        let mut pane_ids: Vec<TileId> = Vec::with_capacity(n);
+        let mut new_scope_ids: Vec<usize> = Vec::with_capacity(n);
+        for i in 0..n {
+            let scope_id = self.next_scope_idx;
+            let mut scope = ScopePanel::new(scope_id);
+            scope.event_ctrl = self.event_ctrl_cache.clone();
+            let name = if single {
+                groups[0]
+                    .elements
+                    .get(i)
+                    .map(|e| e.0.clone())
+                    .unwrap_or_else(|| format!("elem {i}"))
+            } else {
+                format!("elem {i}")
+            };
+            scope.set_name(name);
+            {
+                let data = scope.get_data_mut();
+                for g in &groups {
+                    if let Some(el) = g.elements.get(i) {
+                        data.trace_order.push(el.clone());
+                    }
+                }
+            }
+            let pane_id = self.tree.tiles.insert_pane(scope);
+            pane_ids.push(pane_id);
+            new_scope_ids.push(scope_id);
+            self.next_scope_idx += 1;
+
+            if let Some(ctrl) = &self.event_ctrl_cache {
+                let mut evt = crate::events::PlotEvent::new(crate::events::EventKind::SCOPE_ADDED);
+                evt.scope_manage = Some(crate::events::ScopeManageMeta {
+                    scope_id,
+                    scope_name: None,
+                });
+                ctrl.emit_filtered(evt);
+            }
+        }
+
+        let container = match layout {
+            crate::data::data::SplitLayout::Tabs => {
+                self.tree.tiles.insert_container(Tabs::new(pane_ids.clone()))
+            }
+            crate::data::data::SplitLayout::Grid => {
+                // Nested Linears rather than egui_tiles::Grid so the layout
+                // survives `scope_layout_state` round-trips (the serde has
+                // no Grid variant).
+                let cols = (n as f32).sqrt().ceil() as usize;
+                let mut rows: Vec<TileId> = Vec::new();
+                for chunk in pane_ids.chunks(cols.max(1)) {
+                    if chunk.len() == 1 {
+                        rows.push(chunk[0]);
+                    } else {
+                        rows.push(self.tree.tiles.insert_container(Linear::new(
+                            LinearDir::Horizontal,
+                            chunk.to_vec(),
+                        )));
+                    }
+                }
+                if rows.len() == 1 {
+                    rows[0]
+                } else {
+                    self.tree
+                        .tiles
+                        .insert_container(Linear::new(LinearDir::Vertical, rows))
+                }
+            }
+        };
+
+        match self.tree.root.and_then(|r| self.tree.tiles.get_mut(r)) {
+            Some(Tile::Container(Container::Tabs(tabs))) => {
+                tabs.add_child(container);
+                tabs.set_active(container);
+            }
+            Some(Tile::Container(Container::Linear(linear))) => {
+                linear.children.push(container);
+            }
+            Some(Tile::Container(Container::Grid(grid))) => {
+                grid.add_child(container);
+            }
+            Some(Tile::Pane(_)) | None => {
+                if let Some(previous) = self.tree.root {
+                    let tabs = Tabs::new(vec![previous, container]);
+                    let new_root = self.tree.tiles.insert_container(tabs);
+                    self.tree.root = Some(new_root);
+                } else {
+                    self.tree.root = Some(container);
+                }
+            }
+        }
+
+        if remove_from_original {
+            let pane_set: std::collections::HashSet<TileId> = pane_ids.iter().copied().collect();
+            let split_names: std::collections::HashSet<&crate::data::traces::TraceRef> = groups
+                .iter()
+                .flat_map(|g| g.elements.iter())
+                .collect();
+            for (tile_id, tile) in self.tree.tiles.iter_mut() {
+                if pane_set.contains(tile_id) {
+                    continue;
+                }
+                if let Tile::Pane(pane) = tile {
+                    let data = pane.get_data_mut();
+                    for name in &split_names {
+                        data.remove_trace(name);
+                    }
+                }
+            }
+        }
+
+        self.structure_changed = true;
+        new_scope_ids
+    }
+
     fn remove_scope(&mut self, tile_id: TileId) {
         let removed_id = match self.tree.tiles.get(tile_id) {
             Some(Tile::Pane(pane)) => Some(pane.id()),

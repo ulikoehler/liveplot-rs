@@ -175,6 +175,7 @@ impl LivePlotPanel {
                 load_req,
                 add_scope_req,
                 remove_scope_req,
+                split_req,
                 should_trigger_pause,
                 should_trigger_resume,
                 side_changed,
@@ -421,6 +422,7 @@ impl LivePlotPanel {
                     data.pending_requests.load_state.take(),
                     std::mem::take(&mut data.pending_requests.add_scope),
                     data.pending_requests.remove_scope.take(),
+                    data.pending_requests.split_vector.take(),
                     should_trigger_pause,
                     should_trigger_resume,
                     data.settings_changed,
@@ -444,6 +446,14 @@ impl LivePlotPanel {
             }
             if let Some(scope_id) = remove_scope_req {
                 let _ = self.liveplot_panel.remove_scope_by_id(scope_id);
+            }
+            if let Some(split_req) = split_req {
+                self.liveplot_panel.split_vector_groups(
+                    &split_req.bases,
+                    split_req.layout,
+                    split_req.remove_from_original,
+                    &self.traces_data,
+                );
             }
 
             // ── State persistence (save / load) ─────────────────────────────
