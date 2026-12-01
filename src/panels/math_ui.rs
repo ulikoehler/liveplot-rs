@@ -1,6 +1,7 @@
 use crate::data::data::LivePlotData;
 use crate::data::math::{FilterKind, FormulaTimeMode, MathKind, MathTrace, MinMaxMode};
 use crate::data::traces::TraceRef;
+use crate::data::vector::VectorShape;
 use eframe::egui;
 use egui::{Color32, Ui};
 use std::collections::HashMap;
@@ -170,7 +171,9 @@ impl Panel for MathPanel {
     fn update_data(&mut self, data: &mut LivePlotData<'_>) {
         if data.pending_requests.clear_math {
             for def in self.math_traces.iter_mut() {
-                data.traces.clear_trace(&def.name);
+                for name in def.output_trace_names() {
+                    data.traces.clear_trace(&name);
+                }
                 def.reset_runtime_state();
             }
             data.pending_requests.clear_math = false;
@@ -197,7 +200,7 @@ impl Panel for MathPanel {
                 needed.extend(data.traces.all_trace_names());
             }
             needed.extend(inputs);
-            needed.insert(def.name.clone());
+            needed.extend(def.output_trace_names());
         }
 
         // ── Live data pass ───────────────────────────────────────────────
@@ -213,13 +216,21 @@ impl Panel for MathPanel {
         }
 
         for def in self.math_traces.iter_mut() {
-            let out = def.compute_math_trace(&self.sources);
-
-            let tr = data.get_trace_or_new(&def.name);
-            tr.set_live_points(&out);
-            tr.info = def.math_formula_string();
-
-            self.sources.insert(def.name.clone(), out);
+            let outs = def.compute_outputs(&self.sources);
+            let formula = def.math_formula_string();
+            for (name, out) in outs {
+                let tr = data.get_trace_or_new(&name);
+                tr.set_live_points(&out);
+                tr.info = formula.clone();
+                self.sources.insert(name, out);
+            }
+            // Group-output vector ops declare their element group so the
+            // results group in the traces sidebar.
+            if let MathKind::VectorOp { op } = &def.kind {
+                if let Some(shape) = op.output_shape() {
+                    data.traces.vectors.declare(&def.name.0, shape);
+                }
+            }
         }
 
         // ── Snapshot data pass ───────────────────────────────────────────
@@ -243,13 +254,14 @@ impl Panel for MathPanel {
         }
 
         for def in self.math_traces.iter_mut() {
-            let out = def.compute_math_trace(&self.snap_sources);
-
-            let tr = data.get_trace_or_new(&def.name);
-            tr.set_snap_points(&out);
-            tr.info = def.math_formula_string();
-
-            self.snap_sources.insert(def.name.clone(), out);
+            let outs = def.compute_outputs(&self.snap_sources);
+            let formula = def.math_formula_string();
+            for (name, out) in outs {
+                let tr = data.get_trace_or_new(&name);
+                tr.set_snap_points(&out);
+                tr.info = formula.clone();
+                self.snap_sources.insert(name, out);
+            }
         }
     }
 
@@ -317,7 +329,9 @@ impl Panel for MathPanel {
                 }
 
                 // Info string (formula) - clickable to edit
-                let info_text = if let Some(tr) = data.traces.get_trace(&def.name) {
+                let info_text = if let Some(err) = &def.compute_error {
+                    format!("⚠ {err}")
+                } else if let Some(tr) = data.traces.get_trace(&def.name) {
                     tr.info.clone()
                 } else {
                     String::new()
@@ -359,7 +373,12 @@ impl Panel for MathPanel {
                             });
                             ctrl.emit_filtered(evt);
                         }
-                        data.remove_trace(&removing);
+                        for out_name in def.output_trace_names() {
+                            data.remove_trace(&out_name);
+                        }
+                        if matches!(def.kind, MathKind::VectorOp { .. }) {
+                            data.traces.vectors.unregister(&def.name);
+                        }
                         self.math_traces.retain(|d| d.name != removing);
                         if self.editing.as_deref() == Some(&removing) {
                             self.editing = None;
@@ -505,6 +524,7 @@ impl Panel for MathPanel {
                 "Min",
                 "Max",
                 "Formula",
+                "Vector/Matrix",
             ];
             let mut kind_idx: usize = match &self.builder.kind {
                 MathKind::Add { .. } => 0,
@@ -518,6 +538,7 @@ impl Panel for MathPanel {
                     MinMaxMode::Max => 7,
                 },
                 MathKind::Formula { .. } => 8,
+                MathKind::VectorOp { .. } => 9,
             };
 
             let prev_kind_idx = kind_idx;
@@ -535,6 +556,15 @@ impl Panel for MathPanel {
                 .all_trace_names()
                 .into_iter()
                 .filter(|n| *n != self.builder.name)
+                .collect();
+            // Declared vector/matrix groups — the operands of vector ops
+            // are base names plus their declared shapes.
+            let vector_bases: Vec<(TraceRef, crate::data::vector::VectorShape)> = data
+                .traces
+                .vectors
+                .groups()
+                .map(|g| (g.base.clone(), g.shape))
+                .filter(|(b, _)| *b != self.builder.name)
                 .collect();
 
             if kind_idx != prev_kind_idx {
@@ -577,6 +607,25 @@ impl Panel for MathPanel {
                     8 => MathKind::Formula {
                         expr: String::new(),
                     },
+                    9 => {
+                        let (a, sa) = vector_bases
+                            .first()
+                            .cloned()
+                            .unwrap_or_else(|| (TraceRef::default(), VectorShape::Vector(0)));
+                        let (b, sb) = vector_bases
+                            .get(1)
+                            .cloned()
+                            .unwrap_or_else(|| (a.clone(), sa));
+                        MathKind::VectorOp {
+                            op: crate::data::math::VectorOp::ElementWise {
+                                a,
+                                sa,
+                                b,
+                                sb,
+                                op: crate::data::math::VectorBinOp::Mul,
+                            },
+                        }
+                    }
                     _ => MathKind::Add { inputs: vec![] },
                 };
             }
@@ -946,6 +995,221 @@ impl Panel for MathPanel {
                         }
                     }
                 }
+                MathKind::VectorOp { op } => {
+                    use crate::data::math::{VectorBinOp, VectorOp as VOp};
+                    if vector_bases.is_empty() {
+                        ui.colored_label(
+                            Color32::YELLOW,
+                            "No declared vector/matrix groups — declare one first.",
+                        );
+                    }
+                    // Picker for a declared group operand (base + shape).
+                    let base_picker = |
+                        ui: &mut Ui,
+                        salt: &str,
+                        label: &str,
+                        cur: &TraceRef,
+                        cur_shape: &mut VectorShape,
+                    | {
+                        let mut sel = cur.0.clone();
+                        let shape_lbl = |s: &VectorShape| match s {
+                            VectorShape::Vector(n) => format!("{n}"),
+                            VectorShape::Matrix { rows, cols } => format!("{rows}×{cols}"),
+                        };
+                        egui::ComboBox::from_id_salt(salt)
+                            .selected_text(format!("{} ({})", label, cur.0))
+                            .show_ui(ui, |ui| {
+                                for (b, s) in &vector_bases {
+                                    ui.selectable_value(
+                                        &mut sel,
+                                        b.0.clone(),
+                                        format!("{} ({})", b.0, shape_lbl(s)),
+                                    );
+                                }
+                            });
+                        if sel != cur.0 {
+                            if let Some((b, s)) =
+                                vector_bases.iter().find(|(b, _)| b.0 == sel).cloned()
+                            {
+                                *cur_shape = s;
+                                return Some(b);
+                            }
+                        }
+                        None
+                    };
+
+                    let op_names = [
+                        "Element-wise",
+                        "Scalar broadcast",
+                        "Dot product",
+                        "Cross product",
+                        "Norm",
+                        "MatMul",
+                        "Transpose",
+                        "Element index",
+                    ];
+                    let mut which: usize = match op {
+                        VOp::ElementWise { .. } => 0,
+                        VOp::ScalarBroadcast { .. } => 1,
+                        VOp::Dot { .. } => 2,
+                        VOp::Cross { .. } => 3,
+                        VOp::Norm { .. } => 4,
+                        VOp::MatMul { .. } => 5,
+                        VOp::Transpose { .. } => 6,
+                        VOp::ElementIndex { .. } => 7,
+                    };
+                    egui::ComboBox::from_label("Op")
+                        .selected_text(op_names[which])
+                        .show_ui(ui, |ui| {
+                            for (i, n) in op_names.iter().enumerate() {
+                                ui.selectable_value(&mut which, i, *n);
+                            }
+                        });
+
+                    // Current operands (any variant), so switching ops keeps
+                    // the user's picks where they fit.
+                    let (ca, csa, cb, csb): (
+                        TraceRef,
+                        VectorShape,
+                        Option<(TraceRef, VectorShape)>,
+                        VectorBinOp,
+                    ) = match op {
+                        VOp::ElementWise { a, sa, b, sb, op: bo } => {
+                            (a.clone(), *sa, Some((b.clone(), *sb)), *bo)
+                        }
+                        VOp::ScalarBroadcast { a, sa, op: bo, .. } => {
+                            (a.clone(), *sa, None, *bo)
+                        }
+                        VOp::Dot { a, sa, b, sb }
+                        | VOp::Cross { a, sa, b, sb }
+                        | VOp::MatMul { a, sa, b, sb } => {
+                            (a.clone(), *sa, Some((b.clone(), *sb)), VectorBinOp::Mul)
+                        }
+                        VOp::Norm { a, sa } | VOp::Transpose { a, sa } => {
+                            (a.clone(), *sa, None, VectorBinOp::Mul)
+                        }
+                        VOp::ElementIndex { a, sa, .. } => {
+                            (a.clone(), *sa, None, VectorBinOp::Mul)
+                        }
+                    };
+                    let (mut na, mut nsa) = (ca, csa);
+                    let (mut nb, mut nsb) = cb.unwrap_or_else(|| {
+                        vector_bases
+                            .first()
+                            .cloned()
+                            .unwrap_or_else(|| (na.clone(), nsa))
+                    });
+                    let mut bop = csb;
+                    let mut scalar = match op {
+                        VOp::ScalarBroadcast { s, .. } => s.clone(),
+                        _ => trace_names.first().cloned().unwrap_or_default(),
+                    };
+                    let mut index = match op {
+                        VOp::ElementIndex { index, .. } => *index,
+                        _ => 0,
+                    };
+
+                    ui.horizontal(|ui| {
+                        ui.label("A");
+                        if let Some(b) = base_picker(ui, "vop_a", "A", &na, &mut nsa) {
+                            na = b;
+                        }
+                    });
+                    // Second group operand for binary ops.
+                    if matches!(which, 0 | 2 | 3 | 5) {
+                        ui.horizontal(|ui| {
+                            ui.label("B");
+                            if let Some(b) = base_picker(ui, "vop_b", "B", &nb, &mut nsb) {
+                                nb = b;
+                            }
+                        });
+                    }
+                    // Scalar operand for broadcast.
+                    if which == 1 {
+                        ui.horizontal(|ui| {
+                            ui.label("Scalar");
+                            let mut sel = scalar.0.clone();
+                            egui::ComboBox::from_id_salt("vop_scalar")
+                                .selected_text(sel.clone())
+                                .show_ui(ui, |ui| {
+                                    for n in &trace_names {
+                                        ui.selectable_value(
+                                            &mut sel,
+                                            n.0.clone(),
+                                            n.0.clone(),
+                                        );
+                                    }
+                                });
+                            if sel != scalar.0 {
+                                scalar = TraceRef::new(sel);
+                            }
+                        });
+                    }
+                    // Bin-op selector for elementwise/broadcast.
+                    if matches!(which, 0 | 1) {
+                        ui.horizontal(|ui| {
+                            ui.label("op");
+                            for (bo, lbl) in [
+                                (VectorBinOp::Add, "+"),
+                                (VectorBinOp::Sub, "-"),
+                                (VectorBinOp::Mul, "×"),
+                                (VectorBinOp::Div, "÷"),
+                            ] {
+                                ui.selectable_value(&mut bop, bo, lbl);
+                            }
+                        });
+                    }
+                    if which == 7 {
+                        ui.horizontal(|ui| {
+                            ui.label("index");
+                            ui.add(egui::DragValue::new(&mut index).speed(1));
+                        });
+                    }
+
+                    *op = match which {
+                        0 => VOp::ElementWise {
+                            a: na,
+                            sa: nsa,
+                            b: nb,
+                            sb: nsb,
+                            op: bop,
+                        },
+                        1 => VOp::ScalarBroadcast {
+                            a: na,
+                            sa: nsa,
+                            s: scalar,
+                            op: bop,
+                        },
+                        2 => VOp::Dot {
+                            a: na,
+                            sa: nsa,
+                            b: nb,
+                            sb: nsb,
+                        },
+                        3 => VOp::Cross {
+                            a: na,
+                            sa: nsa,
+                            b: nb,
+                            sb: nsb,
+                        },
+                        4 => VOp::Norm { a: na, sa: nsa },
+                        5 => VOp::MatMul {
+                            a: na,
+                            sa: nsa,
+                            b: nb,
+                            sb: nsb,
+                        },
+                        6 => VOp::Transpose { a: na, sa: nsa },
+                        _ => VOp::ElementIndex {
+                            a: na,
+                            sa: nsa,
+                            index,
+                        },
+                    };
+                    if let Err(e) = op.validate() {
+                        ui.colored_label(Color32::LIGHT_RED, e);
+                    }
+                }
             }
 
             // Unified Style and Save section
@@ -976,6 +1240,7 @@ impl Panel for MathPanel {
                     MathKind::Formula { expr } => {
                         !expr.trim().is_empty() && crate::data::expr::parse(expr).is_ok()
                     }
+                    MathKind::VectorOp { op } => op.validate().is_ok(),
                     _ => true,
                 };
                 let can_save = !self.builder.name.0.is_empty() && !duplicate_name && formula_ok;
@@ -1017,6 +1282,26 @@ impl Panel for MathPanel {
                                         if old != new {
                                             tr.reset_runtime_state();
                                         }
+                                    }
+                                }
+
+                                // A vector op whose outputs changed (kind
+                                // switch or rename) leaves stale `out[i]`
+                                // element traces and a group declaration —
+                                // remove what the new def won't reproduce.
+                                if let Some(i) = replace_idx {
+                                    let old = &self.math_traces[i];
+                                    if matches!(old.kind, MathKind::VectorOp { .. }) {
+                                        let new_outs: std::collections::HashSet<TraceRef> =
+                                            tr.output_trace_names().into_iter().collect();
+                                        for n in old.output_trace_names() {
+                                            if new_outs.contains(&n) {
+                                                data.traces.clear_trace(&n);
+                                            } else {
+                                                data.remove_trace(&n);
+                                            }
+                                        }
+                                        data.traces.vectors.unregister(&old.name);
                                     }
                                 }
 

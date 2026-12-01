@@ -34,6 +34,7 @@ use serde::{Deserialize, Serialize};
 /// more explicit. The inner string must match a key present in the `sources` map
 /// passed to computation routines.
 use crate::data::traces::TraceRef;
+use crate::data::vector::{element_name_at, VectorShape};
 
 /// Parameters describing a biquad / low-order IIR filter in direct form I.
 ///
@@ -86,6 +87,247 @@ pub enum FilterKind {
     Custom { params: BiquadParams },
 }
 
+/// Binary operator shared by vector ops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VectorBinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+impl VectorBinOp {
+    fn apply(self, a: f64, b: f64) -> Option<f64> {
+        match self {
+            VectorBinOp::Add => Some(a + b),
+            VectorBinOp::Sub => Some(a - b),
+            VectorBinOp::Mul => Some(a * b),
+            // Same convention as `MathKind::Divide`: skip near-zero divisors.
+            VectorBinOp::Div => (b.abs() > 1e-12).then_some(a / b),
+        }
+    }
+
+    fn symbol(self) -> &'static str {
+        match self {
+            VectorBinOp::Add => "+",
+            VectorBinOp::Sub => "-",
+            VectorBinOp::Mul => "*",
+            VectorBinOp::Div => "/",
+        }
+    }
+}
+
+/// Vector/matrix operation producing either a scalar output (under the
+/// math trace's own name) or a group of element outputs (`name[i]` /
+/// `name[r,c]`).
+///
+/// Operand references are the *declared base names*; the declared shapes
+/// are stored alongside so computation needs no registry access. Shape
+/// mismatches are errors (`validate`), never silent broadcasts.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum VectorOp {
+    /// `out[k] = a[k] op b[k]` — same declared shape required.
+    ElementWise {
+        a: TraceRef,
+        sa: VectorShape,
+        b: TraceRef,
+        sb: VectorShape,
+        op: VectorBinOp,
+    },
+    /// `out[k] = a[k] op s(t)` — scalar trace broadcast over all elements.
+    ScalarBroadcast {
+        a: TraceRef,
+        sa: VectorShape,
+        s: TraceRef,
+        op: VectorBinOp,
+    },
+    /// `out(t) = Σ_k a[k]·b[k]` — scalar output; same vector length required.
+    Dot {
+        a: TraceRef,
+        sa: VectorShape,
+        b: TraceRef,
+        sb: VectorShape,
+    },
+    /// `out = a × b` — 3-vectors only; vector output of length 3.
+    Cross {
+        a: TraceRef,
+        sa: VectorShape,
+        b: TraceRef,
+        sb: VectorShape,
+    },
+    /// `out(t) = ||a(t)||₂` — scalar output.
+    Norm { a: TraceRef, sa: VectorShape },
+    /// `out[r,c] = Σ_k A[r,k]·B[k,c]` — matrices; `A.cols == B.rows`;
+    /// matrix output `A.rows × B.cols`.
+    MatMul {
+        a: TraceRef,
+        sa: VectorShape,
+        b: TraceRef,
+        sb: VectorShape,
+    },
+    /// `out[c,r] = a[r,c]` — matrix output with swapped dims.
+    Transpose { a: TraceRef, sa: VectorShape },
+    /// `out(t) = a[k](t)` — scalar output (extract one element).
+    ElementIndex {
+        a: TraceRef,
+        sa: VectorShape,
+        index: usize,
+    },
+}
+
+impl VectorOp {
+    /// Declared input element names (both operands flattened) plus any
+    /// scalar operand names.
+    pub fn input_names(&self) -> Vec<TraceRef> {
+        let mut out = Vec::new();
+        let push_elems = |out: &mut Vec<TraceRef>, base: &TraceRef, s: &VectorShape| {
+            for k in 0..s.len() {
+                out.push(element_name_at(&base.0, *s, k));
+            }
+        };
+        match self {
+            VectorOp::ElementWise { a, sa, b, sb, .. }
+            | VectorOp::Dot { a, sa, b, sb }
+            | VectorOp::Cross { a, sa, b, sb }
+            | VectorOp::MatMul { a, sa, b, sb } => {
+                push_elems(&mut out, a, sa);
+                push_elems(&mut out, b, sb);
+            }
+            VectorOp::ScalarBroadcast { a, sa, s, .. } => {
+                push_elems(&mut out, a, sa);
+                out.push(s.clone());
+            }
+            VectorOp::Norm { a, sa } | VectorOp::Transpose { a, sa } => {
+                push_elems(&mut out, a, sa);
+            }
+            VectorOp::ElementIndex { a, sa, index } => {
+                out.push(element_name_at(&a.0, *sa, *index));
+            }
+        }
+        out
+    }
+
+    /// Declared output shape — `None` for scalar outputs (which land
+    /// under the math trace's own name), `Some(shape)` for group outputs
+    /// (`name[i]` / `name[r,c]` elements).
+    pub fn output_shape(&self) -> Option<VectorShape> {
+        match self {
+            VectorOp::ElementWise { sa, .. } | VectorOp::ScalarBroadcast { sa, .. } => Some(*sa),
+            VectorOp::Dot { .. } | VectorOp::Norm { .. } | VectorOp::ElementIndex { .. } => None,
+            VectorOp::Cross { .. } => Some(VectorShape::Vector(3)),
+            VectorOp::MatMul { sa, sb, .. } => match (sa, sb) {
+                (VectorShape::Matrix { rows, .. }, VectorShape::Matrix { cols, .. }) => {
+                    Some(VectorShape::Matrix {
+                        rows: *rows,
+                        cols: *cols,
+                    })
+                }
+                _ => None,
+            },
+            VectorOp::Transpose { sa, .. } => match sa {
+                VectorShape::Matrix { rows, cols } => Some(VectorShape::Matrix {
+                    rows: *cols,
+                    cols: *rows,
+                }),
+                _ => None,
+            },
+        }
+    }
+
+    /// Output trace names under `base` (the math def's name).
+    pub fn output_names(&self, base: &TraceRef) -> Vec<TraceRef> {
+        match self.output_shape() {
+            Some(shape) => (0..shape.len())
+                .map(|k| element_name_at(&base.0, shape, k))
+                .collect(),
+            None => vec![base.clone()],
+        }
+    }
+
+    /// Static shape checks — errors are hard, never silently broadcast.
+    pub fn validate(&self) -> Result<(), String> {
+        let dims = |s: &VectorShape| match s {
+            VectorShape::Vector(n) => format!("vector({n})"),
+            VectorShape::Matrix { rows, cols } => format!("matrix({rows}×{cols})"),
+        };
+        match self {
+            VectorOp::ElementWise { a, sa, b, sb, .. } => {
+                if sa != sb {
+                    return Err(format!(
+                        "element-wise needs equal shapes: {} is {}, {} is {}",
+                        a.0,
+                        dims(sa),
+                        b.0,
+                        dims(sb)
+                    ));
+                }
+            }
+            VectorOp::Dot { a, sa, b, sb } => {
+                let vectors = matches!(sa, VectorShape::Vector(_))
+                    && matches!(sb, VectorShape::Vector(_));
+                if !vectors || sa != sb {
+                    return Err(format!(
+                        "dot product needs two equal-length vectors: {} is {}, {} is {}",
+                        a.0,
+                        dims(sa),
+                        b.0,
+                        dims(sb)
+                    ));
+                }
+            }
+            VectorOp::Cross { a, sa, b, sb } => {
+                let ok = *sa == VectorShape::Vector(3) && *sb == VectorShape::Vector(3);
+                if !ok {
+                    return Err(format!(
+                        "cross product needs two 3-vectors: {} is {}, {} is {}",
+                        a.0,
+                        dims(sa),
+                        b.0,
+                        dims(sb)
+                    ));
+                }
+            }
+            VectorOp::MatMul { a, sa, b, sb } => {
+                let (VectorShape::Matrix { cols: ka, .. }, VectorShape::Matrix { rows: kb, .. }) =
+                    (sa, sb)
+                else {
+                    return Err("matrix multiply needs two matrices".to_string());
+                };
+                if ka != kb {
+                    return Err(format!(
+                        "matrix multiply needs A.cols == B.rows: {} is {}, {} is {}",
+                        a.0,
+                        dims(sa),
+                        b.0,
+                        dims(sb)
+                    ));
+                }
+            }
+            VectorOp::Transpose { a, sa } => {
+                if !matches!(sa, VectorShape::Matrix { .. }) {
+                    return Err(format!("transpose needs a matrix: {} is {}", a.0, dims(sa)));
+                }
+            }
+            VectorOp::ElementIndex { a, sa, index } => {
+                if *index >= sa.len() {
+                    return Err(format!(
+                        "element index {index} out of range: {} has {} elements",
+                        a.0,
+                        sa.len()
+                    ));
+                }
+            }
+            VectorOp::Norm { a, sa } => {
+                if !matches!(sa, VectorShape::Vector(_)) {
+                    return Err(format!("norm needs a vector: {} is {}", a.0, dims(sa)));
+                }
+            }
+            VectorOp::ScalarBroadcast { .. } => {}
+        }
+        Ok(())
+    }
+}
+
 /// Mathematical operation that defines how a math trace is computed from inputs.
 ///
 /// Each variant describes a different computation. Note which kinds are
@@ -116,6 +358,12 @@ pub enum MathKind {
     /// Free-form expression over traces (`{name}`), `t`, `pi`, `e` and
     /// functions; see [`crate::data::expr`].
     Formula { expr: String },
+    /// Vector/matrix operation over declared trace groups. Scalar-output
+    /// ops (dot, norm, element pick) produce one trace under the def's
+    /// name; group-output ops (element-wise, cross, matmul, transpose,
+    /// scalar broadcast) produce `{name}[i]` / `{name}[r,c]` element
+    /// traces — see [`MathTrace::compute_outputs`].
+    VectorOp { op: VectorOp },
 }
 
 /// How the `t` variable in [`MathKind::Formula`] expressions is evaluated.
@@ -151,6 +399,11 @@ pub struct MathTrace {
     /// evaluated history). Not persisted.
     #[serde(skip)]
     pub hist_state: crate::data::expr::HistState,
+    /// Last shape-validation error for [`MathKind::VectorOp`] defs (e.g.
+    /// mismatched operand shapes). Surfaced in the math panel; not
+    /// persisted.
+    #[serde(skip)]
+    pub compute_error: Option<String>,
 }
 
 /// Compute a math trace from the provided `sources`.
@@ -173,6 +426,7 @@ impl MathTrace {
             time_mode: FormulaTimeMode::Absolute,
             t_origin: None,
             hist_state: crate::data::expr::HistState::default(),
+            compute_error: None,
         }
     }
 
@@ -188,6 +442,18 @@ impl MathTrace {
         &mut self,
         sources: &HashMap<TraceRef, Vec<[f64; 2]>>,
     ) -> Vec<[f64; 2]> {
+        // Multi-output vector ops go through `compute_vector`; scalar
+        // outputs land under `self.name`, group ops produce no own-name
+        // trace (their `name[i]` elements carry the data).
+        if matches!(self.kind, MathKind::VectorOp { .. }) {
+            return self
+                .compute_vector(sources)
+                .into_iter()
+                .find(|(n, _)| *n == self.name)
+                .map(|(_, pts)| pts)
+                .unwrap_or_default();
+        }
+
         let mut out = if let Some(points) = sources.get(&self.name) {
             points.clone()
         } else {
@@ -633,9 +899,204 @@ impl MathTrace {
                     }
                 }
             }
+            MathKind::VectorOp { .. } => unreachable!("handled above"),
         }
 
         out
+    }
+
+    /// Trace names this def produces under its own name — one scalar
+    /// output for regular kinds and scalar-output vector ops, or the
+    /// `{name}[i]` / `{name}[r,c]` element list for group-output vector
+    /// ops.
+    pub fn output_trace_names(&self) -> Vec<TraceRef> {
+        match &self.kind {
+            MathKind::VectorOp { op } => op.output_names(&self.name),
+            _ => vec![self.name.clone()],
+        }
+    }
+
+    /// Compute every output this def produces. For scalar kinds this is a
+    /// single `(name, points)` pair (same as [`Self::compute_math_trace`]);
+    /// vector ops may produce several element outputs, each appending
+    /// incrementally from its previous output found in `sources`.
+    pub fn compute_outputs(
+        &mut self,
+        sources: &HashMap<TraceRef, Vec<[f64; 2]>>,
+    ) -> Vec<(TraceRef, Vec<[f64; 2]>)> {
+        if matches!(self.kind, MathKind::VectorOp { .. }) {
+            self.compute_vector(sources)
+        } else {
+            vec![(self.name.clone(), self.compute_math_trace(sources))]
+        }
+    }
+
+    /// Stateless union-grid evaluation shared by all [`VectorOp`] kinds:
+    /// inputs are interpolated per timestamp; elements whose operands are
+    /// absent at `t` simply emit no point at `t`.
+    fn compute_vector(
+        &mut self,
+        sources: &HashMap<TraceRef, Vec<[f64; 2]>>,
+    ) -> Vec<(TraceRef, Vec<[f64; 2]>)> {
+        let MathKind::VectorOp { op } = self.kind.clone() else {
+            return Vec::new();
+        };
+        let out_names = op.output_names(&self.name);
+        if let Err(e) = op.validate() {
+            self.compute_error = Some(e);
+            return out_names.into_iter().map(|n| (n, Vec::new())).collect();
+        }
+        self.compute_error = None;
+
+        // Previous outputs let each element resume from its own tail.
+        let mut outs: Vec<Vec<[f64; 2]>> = out_names
+            .iter()
+            .map(|n| sources.get(n).cloned().unwrap_or_default())
+            .collect();
+
+        let input_names = op.input_names();
+        let slices: Vec<&[[f64; 2]]> = input_names
+            .iter()
+            .filter_map(|n| sources.get(n).map(|v| v.as_slice()))
+            .collect();
+        if slices.is_empty() {
+            return out_names.into_iter().zip(outs).collect();
+        }
+        // Recompute from the earliest output tail so every element stays
+        // aligned even when one output ran ahead.
+        let after = outs
+            .iter()
+            .filter_map(|o| o.last().map(|p| p[0]))
+            .reduce(f64::min);
+        let grid = Self::union_times(&slices, after);
+
+        let mut idx_map: HashMap<TraceRef, usize> = HashMap::new();
+        let mut eval_at = |t: f64, name: &TraceRef| -> Option<f64> {
+            let src = sources.get(name)?;
+            let idx = idx_map.entry(name.clone()).or_insert(0);
+            MathTrace::interpolate_value_at(t, src.as_slice(), idx)
+        };
+        // Only append strictly-newer timestamps — an output whose tail
+        // was already past `t` keeps its points (grid starts at min tail).
+        let push = |out: &mut Vec<[f64; 2]>, t: f64, v: f64| {
+            if out.last().is_none_or(|p| p[0] < t) {
+                out.push([t, v]);
+            }
+        };
+
+        let vec_at = |t: f64,
+                      base: &TraceRef,
+                      shape: &VectorShape,
+                      eval_at: &mut dyn FnMut(f64, &TraceRef) -> Option<f64>| {
+            (0..shape.len())
+                .map(|k| eval_at(t, &element_name_at(&base.0, *shape, k)))
+                .collect::<Vec<Option<f64>>>()
+        };
+
+        for &t in &grid {
+            match &op {
+                VectorOp::ElementWise { a, sa, b, sb, op: bop } => {
+                    for (k, out) in outs.iter_mut().enumerate().take(sa.len()) {
+                        let va = eval_at(t, &element_name_at(&a.0, *sa, k));
+                        let vb = eval_at(t, &element_name_at(&b.0, *sb, k));
+                        if let (Some(x), Some(y)) = (va, vb) {
+                            if let Some(v) = bop.apply(x, y) {
+                                push(out, t, v);
+                            }
+                        }
+                    }
+                }
+                VectorOp::ScalarBroadcast { a, sa, s, op: bop } => {
+                    if let Some(vs) = eval_at(t, s) {
+                        for (k, out) in outs.iter_mut().enumerate().take(sa.len()) {
+                            if let Some(x) = eval_at(t, &element_name_at(&a.0, *sa, k)) {
+                                if let Some(v) = bop.apply(x, vs) {
+                                    push(out, t, v);
+                                }
+                            }
+                        }
+                    }
+                }
+                VectorOp::Dot { a, sa, b, sb } => {
+                    let va = vec_at(t, a, sa, &mut eval_at);
+                    let vb = vec_at(t, b, sb, &mut eval_at);
+                    if va.iter().all(Option::is_some) && vb.iter().all(Option::is_some) {
+                        let dot = va
+                            .iter()
+                            .zip(vb.iter())
+                            .map(|(x, y)| x.unwrap() * y.unwrap())
+                            .sum();
+                        push(&mut outs[0], t, dot);
+                    }
+                }
+                VectorOp::Cross { a, sa, b, sb } => {
+                    let va = vec_at(t, a, sa, &mut eval_at);
+                    let vb = vec_at(t, b, sb, &mut eval_at);
+                    if va.iter().all(Option::is_some) && vb.iter().all(Option::is_some) {
+                        let (ax, ay, az) = (va[0].unwrap(), va[1].unwrap(), va[2].unwrap());
+                        let (bx, by, bz) = (vb[0].unwrap(), vb[1].unwrap(), vb[2].unwrap());
+                        let c = [ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx];
+                        for (k, v) in c.into_iter().enumerate() {
+                            push(&mut outs[k], t, v);
+                        }
+                    }
+                }
+                VectorOp::Norm { a, sa } => {
+                    let va = vec_at(t, a, sa, &mut eval_at);
+                    if va.iter().all(Option::is_some) {
+                        let n2: f64 = va.iter().map(|x| x.unwrap() * x.unwrap()).sum();
+                        push(&mut outs[0], t, n2.sqrt());
+                    }
+                }
+                VectorOp::MatMul { a, sa, b, sb } => {
+                    let (
+                        VectorShape::Matrix {
+                            rows: ra, cols: ka,
+                        },
+                        VectorShape::Matrix {
+                            rows: kb, cols: cb,
+                        },
+                    ) = (*sa, *sb)
+                    else {
+                        unreachable!("validate() guarantees matrix shapes");
+                    };
+                    debug_assert_eq!(ka, kb);
+                    let va = vec_at(t, a, sa, &mut eval_at);
+                    let vb = vec_at(t, b, sb, &mut eval_at);
+                    if va.iter().all(Option::is_some) && vb.iter().all(Option::is_some) {
+                        for r in 0..ra {
+                            for c in 0..cb {
+                                let mut acc = 0.0;
+                                for k in 0..ka {
+                                    acc += va[r * ka + k].unwrap() * vb[k * cb + c].unwrap();
+                                }
+                                push(&mut outs[r * cb + c], t, acc);
+                            }
+                        }
+                    }
+                }
+                VectorOp::Transpose { a, sa } => {
+                    let VectorShape::Matrix { rows, cols } = *sa else {
+                        unreachable!("validate() guarantees a matrix shape");
+                    };
+                    for r in 0..rows {
+                        for c in 0..cols {
+                            if let Some(x) = eval_at(t, &element_name_at(&a.0, *sa, r * cols + c))
+                            {
+                                push(&mut outs[c * rows + r], t, x);
+                            }
+                        }
+                    }
+                }
+                VectorOp::ElementIndex { a, sa, index } => {
+                    if let Some(x) = eval_at(t, &element_name_at(&a.0, *sa, *index)) {
+                        push(&mut outs[0], t, x);
+                    }
+                }
+            }
+        }
+
+        out_names.into_iter().zip(outs).collect()
     }
 
     /// Union of the timestamps of `sources` that are `> after`, sorted
@@ -786,6 +1247,7 @@ impl MathTrace {
             MathKind::Formula { expr } => crate::data::expr::parse(expr)
                 .map(|ast| ast.referenced_traces())
                 .unwrap_or_default(),
+            MathKind::VectorOp { op } => op.input_names(),
         }
     }
 
@@ -850,6 +1312,20 @@ impl MathTrace {
                 }
             }
             MathKind::Formula { expr } => expr.clone(),
+            MathKind::VectorOp { op } => match op {
+                VectorOp::ElementWise { a, b, op: bop, .. } => {
+                    format!("{}[k] {} {}[k]", a.0, bop.symbol(), b.0)
+                }
+                VectorOp::ScalarBroadcast { a, s, op: bop, .. } => {
+                    format!("{}[k] {} {}", a.0, bop.symbol(), s.0)
+                }
+                VectorOp::Dot { a, b, .. } => format!("dot({}, {})", a.0, b.0),
+                VectorOp::Cross { a, b, .. } => format!("{} × {}", a.0, b.0),
+                VectorOp::Norm { a, .. } => format!("‖{}‖", a.0),
+                VectorOp::MatMul { a, b, .. } => format!("{} · {}", a.0, b.0),
+                VectorOp::Transpose { a, .. } => format!("{}ᵀ", a.0),
+                VectorOp::ElementIndex { a, index, .. } => format!("{}[{}]", a.0, index),
+            },
         }
     }
 

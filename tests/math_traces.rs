@@ -516,3 +516,268 @@ fn test_formula_minh_multi_arg() {
     // per-sample min: 3, 2, 6 → running min: 3, 2, 2
     assert_eq!(out, vec![[0.0, 3.0], [1.0, 2.0], [2.0, 2.0]]);
 }
+
+// ── Vector/matrix ops ──────────────────────────────────────────────────────
+
+use liveplot::data::math::{VectorBinOp, VectorOp};
+use liveplot::data::vector::VectorShape;
+
+fn vec3_sources(base: &str, vals: &[[f64; 4]]) -> HashMap<TraceRef, Vec<[f64; 2]>> {
+    let mut m = HashMap::new();
+    for row in vals.iter() {
+        for i in 0..3 {
+            m.entry(TraceRef::new(format!("{base}[{i}]")))
+                .or_insert_with(Vec::new)
+                .push([row[0], row[i + 1]]);
+        }
+    }
+    m
+}
+
+#[test]
+fn vector_elementwise_mul_produces_element_outputs() {
+    let mut trace = MathTrace::new(
+        TraceRef::new("prod"),
+        MathKind::VectorOp {
+            op: VectorOp::ElementWise {
+                a: TraceRef::new("a"),
+                sa: VectorShape::Vector(2),
+                b: TraceRef::new("b"),
+                sb: VectorShape::Vector(2),
+                op: VectorBinOp::Mul,
+            },
+        },
+    );
+    let sources = make_sources(&[
+        ("a[0]", vec![[0.0, 2.0], [1.0, 4.0]]),
+        ("a[1]", vec![[0.0, 3.0], [1.0, 5.0]]),
+        ("b[0]", vec![[0.0, 10.0], [1.0, 20.0]]),
+        ("b[1]", vec![[0.0, 30.0], [1.0, 50.0]]),
+    ]);
+    let outs = trace.compute_outputs(&sources);
+    assert_eq!(outs.len(), 2);
+    assert_eq!(outs[0].0, TraceRef::new("prod[0]"));
+    assert_eq!(outs[0].1, vec![[0.0, 20.0], [1.0, 80.0]]);
+    assert_eq!(outs[1].0, TraceRef::new("prod[1]"));
+    assert_eq!(outs[1].1, vec![[0.0, 90.0], [1.0, 250.0]]);
+    assert!(trace.compute_error.is_none());
+}
+
+#[test]
+fn vector_dot_produces_scalar_output() {
+    let mut trace = MathTrace::new(
+        TraceRef::new("d"),
+        MathKind::VectorOp {
+            op: VectorOp::Dot {
+                a: TraceRef::new("a"),
+                sa: VectorShape::Vector(2),
+                b: TraceRef::new("b"),
+                sb: VectorShape::Vector(2),
+            },
+        },
+    );
+    let sources = make_sources(&[
+        ("a[0]", vec![[0.0, 1.0], [1.0, 2.0]]),
+        ("a[1]", vec![[0.0, 3.0], [1.0, 4.0]]),
+        ("b[0]", vec![[0.0, 5.0], [1.0, 6.0]]),
+        ("b[1]", vec![[0.0, 7.0], [1.0, 8.0]]),
+    ]);
+    let outs = trace.compute_outputs(&sources);
+    assert_eq!(outs.len(), 1);
+    assert_eq!(outs[0].0, TraceRef::new("d"));
+    assert_eq!(outs[0].1, vec![[0.0, 1.0 * 5.0 + 3.0 * 7.0], [1.0, 2.0 * 6.0 + 4.0 * 8.0]]);
+}
+
+#[test]
+fn vector_scalar_broadcast_multiplies_every_element() {
+    let mut trace = MathTrace::new(
+        TraceRef::new("scaled"),
+        MathKind::VectorOp {
+            op: VectorOp::ScalarBroadcast {
+                a: TraceRef::new("v"),
+                sa: VectorShape::Vector(2),
+                s: TraceRef::new("gain"),
+                op: VectorBinOp::Mul,
+            },
+        },
+    );
+    let sources = make_sources(&[
+        ("v[0]", vec![[0.0, 2.0], [1.0, 3.0]]),
+        ("v[1]", vec![[0.0, 4.0], [1.0, 5.0]]),
+        ("gain", vec![[0.0, 10.0], [1.0, 0.5]]),
+    ]);
+    let outs = trace.compute_outputs(&sources);
+    assert_eq!(outs[0].1, vec![[0.0, 20.0], [1.0, 1.5]]);
+    assert_eq!(outs[1].1, vec![[0.0, 40.0], [1.0, 2.5]]);
+}
+
+#[test]
+fn vector_norm_and_cross() {
+    let mut norm = MathTrace::new(
+        TraceRef::new("n"),
+        MathKind::VectorOp {
+            op: VectorOp::Norm {
+                a: TraceRef::new("v"),
+                sa: VectorShape::Vector(3),
+            },
+        },
+    );
+    let sources = vec3_sources("v", &[[0.0, 3.0, 4.0, 0.0]]);
+    let outs = norm.compute_outputs(&sources);
+    assert_eq!(outs[0].1, vec![[0.0, 5.0]]);
+
+    let mut cross = MathTrace::new(
+        TraceRef::new("c"),
+        MathKind::VectorOp {
+            op: VectorOp::Cross {
+                a: TraceRef::new("x"),
+                sa: VectorShape::Vector(3),
+                b: TraceRef::new("y"),
+                sb: VectorShape::Vector(3),
+            },
+        },
+    );
+    let mut sources = vec3_sources("x", &[[0.0, 1.0, 0.0, 0.0]]);
+    for (k, row) in vec3_sources("y", &[[0.0, 0.0, 1.0, 0.0]]) {
+        sources.insert(k, row);
+    }
+    let outs = cross.compute_outputs(&sources);
+    // x̂ × ŷ = ẑ
+    assert_eq!(outs[0].1, vec![[0.0, 0.0]]);
+    assert_eq!(outs[1].1, vec![[0.0, 0.0]]);
+    assert_eq!(outs[2].1, vec![[0.0, 1.0]]);
+}
+
+#[test]
+fn matrix_matmul_and_transpose() {
+    // A = [[1,2],[3,4]], B = [[5,6],[7,8]] → A·B = [[19,22],[43,50]]
+    let mut mm = MathTrace::new(
+        TraceRef::new("m"),
+        MathKind::VectorOp {
+            op: VectorOp::MatMul {
+                a: TraceRef::new("A"),
+                sa: VectorShape::Matrix { rows: 2, cols: 2 },
+                b: TraceRef::new("B"),
+                sb: VectorShape::Matrix { rows: 2, cols: 2 },
+            },
+        },
+    );
+    let sources = make_sources(&[
+        ("A[0,0]", vec![[0.0, 1.0]]),
+        ("A[0,1]", vec![[0.0, 2.0]]),
+        ("A[1,0]", vec![[0.0, 3.0]]),
+        ("A[1,1]", vec![[0.0, 4.0]]),
+        ("B[0,0]", vec![[0.0, 5.0]]),
+        ("B[0,1]", vec![[0.0, 6.0]]),
+        ("B[1,0]", vec![[0.0, 7.0]]),
+        ("B[1,1]", vec![[0.0, 8.0]]),
+    ]);
+    let outs = mm.compute_outputs(&sources);
+    assert_eq!(outs.len(), 4);
+    assert_eq!(outs[0].0, TraceRef::new("m[0,0]"));
+    assert_eq!(outs[0].1, vec![[0.0, 19.0]]);
+    assert_eq!(outs[1].1, vec![[0.0, 22.0]]);
+    assert_eq!(outs[2].1, vec![[0.0, 43.0]]);
+    assert_eq!(outs[3].1, vec![[0.0, 50.0]]);
+
+    let mut tr = MathTrace::new(
+        TraceRef::new("t"),
+        MathKind::VectorOp {
+            op: VectorOp::Transpose {
+                a: TraceRef::new("A"),
+                sa: VectorShape::Matrix { rows: 2, cols: 2 },
+            },
+        },
+    );
+    let outs = tr.compute_outputs(&sources);
+    assert_eq!(outs[0].0, TraceRef::new("t[0,0]"));
+    assert_eq!(outs[0].1, vec![[0.0, 1.0]]); // A[0,0]
+    assert_eq!(outs[1].0, TraceRef::new("t[0,1]"));
+    assert_eq!(outs[1].1, vec![[0.0, 3.0]]); // A[1,0]
+    assert_eq!(outs[2].0, TraceRef::new("t[1,0]"));
+    assert_eq!(outs[2].1, vec![[0.0, 2.0]]); // A[0,1]
+    assert_eq!(outs[3].1, vec![[0.0, 4.0]]); // A[1,1]
+}
+
+#[test]
+fn vector_element_index_and_incremental() {
+    let mut trace = MathTrace::new(
+        TraceRef::new("pick"),
+        MathKind::VectorOp {
+            op: VectorOp::ElementIndex {
+                a: TraceRef::new("v"),
+                sa: VectorShape::Vector(3),
+                index: 1,
+            },
+        },
+    );
+    let sources = make_sources(&[("v[1]", vec![[0.0, 7.0], [1.0, 8.0]])]);
+    let outs = trace.compute_outputs(&sources);
+    assert_eq!(outs[0].0, TraceRef::new("pick"));
+    assert_eq!(outs[0].1, vec![[0.0, 7.0], [1.0, 8.0]]);
+
+    // Second call with grown input + previous output present appends only.
+    let mut sources2 = sources.clone();
+    sources2
+        .get_mut(&TraceRef::new("v[1]"))
+        .unwrap()
+        .push([2.0, 9.0]);
+    sources2.insert(TraceRef::new("pick"), outs[0].1.clone());
+    let outs2 = trace.compute_outputs(&sources2);
+    assert_eq!(outs2[0].1, vec![[0.0, 7.0], [1.0, 8.0], [2.0, 9.0]]);
+}
+
+#[test]
+fn vector_shape_mismatch_is_error() {
+    let mut trace = MathTrace::new(
+        TraceRef::new("bad"),
+        MathKind::VectorOp {
+            op: VectorOp::Dot {
+                a: TraceRef::new("a"),
+                sa: VectorShape::Vector(3),
+                b: TraceRef::new("b"),
+                sb: VectorShape::Vector(2),
+            },
+        },
+    );
+    let sources = make_sources(&[("a[0]", vec![[0.0, 1.0]]), ("b[0]", vec![[0.0, 2.0]])]);
+    let outs = trace.compute_outputs(&sources);
+    assert!(trace.compute_error.is_some());
+    assert!(outs.iter().all(|(_, pts)| pts.is_empty()));
+}
+
+#[test]
+fn vector_outputs_incrementally_append_per_element() {
+    let mut trace = MathTrace::new(
+        TraceRef::new("prod"),
+        MathKind::VectorOp {
+            op: VectorOp::ElementWise {
+                a: TraceRef::new("a"),
+                sa: VectorShape::Vector(2),
+                b: TraceRef::new("b"),
+                sb: VectorShape::Vector(2),
+                op: VectorBinOp::Add,
+            },
+        },
+    );
+    let sources = make_sources(&[
+        ("a[0]", vec![[0.0, 1.0]]),
+        ("a[1]", vec![[0.0, 10.0]]),
+        ("b[0]", vec![[0.0, 2.0]]),
+        ("b[1]", vec![[0.0, 20.0]]),
+    ]);
+    let outs1 = trace.compute_outputs(&sources);
+    assert_eq!(outs1[0].1, vec![[0.0, 3.0]]);
+
+    // Feed outputs back plus new input tail — elements keep history.
+    let mut sources2 = sources.clone();
+    sources2.get_mut(&TraceRef::new("a[0]")).unwrap().push([1.0, 5.0]);
+    sources2.get_mut(&TraceRef::new("b[0]")).unwrap().push([1.0, 6.0]);
+    for (n, pts) in &outs1 {
+        sources2.insert(n.clone(), pts.clone());
+    }
+    let outs2 = trace.compute_outputs(&sources2);
+    assert_eq!(outs2[0].1, vec![[0.0, 3.0], [1.0, 11.0]]);
+    // prod[1] got no new input at t=1 → stays at its old tail.
+    assert_eq!(outs2[1].1, vec![[0.0, 30.0]]);
+}
