@@ -1046,6 +1046,22 @@ impl TracesCollection {
         }
     }
 
+    /// Recolour a group of elements: element *k* gets `palette[k % len]`
+    /// so the members fan out over the active palette in declaration order.
+    /// Elements that don't exist yet are skipped.
+    pub fn recolor_group(&mut self, elements: &[TraceRef]) {
+        let palette = crate::color_scheme::global_palette();
+        if palette.is_empty() {
+            return;
+        }
+        for (i, name) in elements.iter().enumerate() {
+            if let Some(tr) = self.traces.get_mut(name) {
+                tr.look.color = palette[i % palette.len()];
+                tr.creation_index = i;
+            }
+        }
+    }
+
     /// Find the first palette slot not currently used by any existing trace.
     ///
     /// Returns the index to use for `TraceLook::new(index)` so that a newly

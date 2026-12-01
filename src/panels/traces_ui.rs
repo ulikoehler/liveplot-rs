@@ -4,7 +4,9 @@ use crate::data::{data::LivePlotData, traces::TraceRef};
 use eframe::egui;
 use egui::{Id, Ui};
 use egui_material_icons::icons::{
-    ICON_ADD, ICON_CLOSE, ICON_DELETE_SWEEP, ICON_DRAG_INDICATOR, ICON_TRENDING_UP,
+    ICON_ADD, ICON_CLOSE, ICON_DELETE_SWEEP, ICON_DRAG_INDICATOR, ICON_EXPAND_LESS,
+    ICON_EXPAND_MORE, ICON_PALETTE, ICON_STYLE, ICON_TRENDING_UP, ICON_VISIBILITY,
+    ICON_VISIBILITY_OFF,
 };
 use egui_table::{HeaderRow as EgHeaderRow, Table, TableDelegate};
 
@@ -25,6 +27,14 @@ pub struct TracesPanel {
     pub state: PanelState,
     pub look_editor_trace: Option<TraceRef>,
     pub look_editor_xy_pair: Option<(usize, usize)>,
+    /// Group whose style editor is open in the bottom panel — edits apply
+    /// to every arrived element of the group.
+    pub look_editor_group: Option<TraceRef>,
+    /// Scratch look edited while `look_editor_group` is open; copied into
+    /// every element each frame so the editor stays authoritative.
+    group_look_scratch: Option<crate::data::trace_look::TraceLook>,
+    /// Collapsed vector/matrix group bases (default: expanded).
+    pub collapsed_groups: std::collections::HashSet<TraceRef>,
     pub hover_trace: Option<Vec<TraceRef>>,
     pub dragging_trace: Option<DragPayload>,
     /// Ctrl/Shift multi-selection shared between the table and scope lists.
@@ -39,6 +49,9 @@ impl Default for TracesPanel {
             state: PanelState::new("Traces", ICON_TRENDING_UP.codepoint),
             look_editor_trace: None,
             look_editor_xy_pair: None,
+            look_editor_group: None,
+            group_look_scratch: None,
+            collapsed_groups: std::collections::HashSet::new(),
             hover_trace: None,
             dragging_trace: None,
             selection: TraceSelection::default(),
@@ -145,7 +158,9 @@ impl Panel for TracesPanel {
 
         // Render the trace look editor in a bottom panel so it stays visible
         // without scrolling.
-        let has_editor = self.look_editor_trace.is_some() || self.look_editor_xy_pair.is_some();
+        let has_editor = self.look_editor_trace.is_some()
+            || self.look_editor_xy_pair.is_some()
+            || self.look_editor_group.is_some();
         if has_editor {
             egui::Panel::bottom("traces_look_editor_panel")
                 .default_size(180.0)
@@ -153,7 +168,67 @@ impl Panel for TracesPanel {
                 .max_size(ui.available_height() * 0.45)
                 .resizable(true)
                 .show(ui, |ui| {
-                    if let Some(tn) = self.look_editor_trace.clone() {
+                    if let Some(base) = self.look_editor_group.clone() {
+                        // Group style editor: the scratch look is
+                        // authoritative — every edit is mirrored into all
+                        // arrived elements immediately.
+                        let elements = data
+                            .traces
+                            .vectors
+                            .group(&base)
+                            .map(|g| g.elements.clone())
+                            .unwrap_or_default();
+                        egui::Frame::group(ui.style()).show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.strong(format!("Group Style: {}", base));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .small_button(format!(
+                                                "{} Close",
+                                                ICON_CLOSE.codepoint
+                                            ))
+                                            .clicked()
+                                        {
+                                            self.look_editor_group = None;
+                                            self.group_look_scratch = None;
+                                        }
+                                    },
+                                );
+                            });
+                            ui.separator();
+                            if let Some(scratch) = self.group_look_scratch.as_mut() {
+                                #[cfg(feature = "volcano")]
+                                let volcano = data
+                                    .scope_data
+                                    .iter()
+                                    .find(|s| {
+                                        elements.iter().any(|e| s.trace_order.contains(e))
+                                    })
+                                    .is_some_and(|s| s.volcano_enabled);
+                                #[cfg(not(feature = "volcano"))]
+                                let volcano = false;
+                                render_trace_look_editor_inner(scratch, ui, true, volcano);
+                                for el in &elements {
+                                    if let Some(tr) = data.traces.get_trace_mut(el) {
+                                        tr.look = scratch.clone();
+                                    }
+                                }
+                            } else {
+                                // Seed the scratch from the first arrived
+                                // element so the group keeps its look.
+                                if let Some(first) = elements
+                                    .iter()
+                                    .find_map(|el| data.traces.get_trace(el))
+                                {
+                                    self.group_look_scratch = Some(first.look.clone());
+                                } else {
+                                    self.look_editor_group = None;
+                                }
+                            }
+                        });
+                    } else if let Some(tn) = self.look_editor_trace.clone() {
                         self.look_editor_xy_pair = None;
                         if let Some(tr) = data.traces.get_trace_mut(&tn) {
                             egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -254,24 +329,95 @@ impl Panel for TracesPanel {
                 self.hover_trace = None;
 
                 #[derive(Clone)]
-                struct Row {
-                    name: TraceRef,
+                enum RowKind {
+                    /// Ordinary trace (or a `name[i]`-looking trace whose
+                    /// base was never declared).
+                    Plain,
+                    /// Declared vector/matrix group header.
+                    Group {
+                        base: TraceRef,
+                        shape: crate::data::vector::VectorShape,
+                        /// Declared elements that currently exist.
+                        arrived: Vec<TraceRef>,
+                        total: usize,
+                    },
+                    /// Element row of a declared group (indented).
+                    Element,
                 }
-                let mut names = data.traces.all_trace_names();
-                names.sort_by_key(|n| {
+
+                #[derive(Clone)]
+                struct Row {
+                    /// Trace name for Plain/Element rows, base name for Group.
+                    name: TraceRef,
+                    kind: RowKind,
+                }
+
+                // Build the row list: each declared group is a unit sorted
+                // at its earliest arrived element; plain traces keep their
+                // own creation order.
+                let creation_index = |n: &TraceRef| {
                     data.traces
                         .get_trace(n)
                         .map(|t| t.creation_index)
                         .unwrap_or(usize::MAX)
-                });
-                let rows: Vec<Row> = names.into_iter().map(|name| Row { name }).collect();
+                };
+                let mut units: Vec<(usize, Vec<Row>)> = Vec::new();
+                for g in data.traces.vectors.groups() {
+                    let arrived: Vec<TraceRef> = g
+                        .elements
+                        .iter()
+                        .filter(|e| data.traces.contains_key(e))
+                        .cloned()
+                        .collect();
+                    let pos = arrived.iter().map(&creation_index).min().unwrap_or(usize::MAX);
+                    let mut unit = vec![Row {
+                        name: g.base.clone(),
+                        kind: RowKind::Group {
+                            base: g.base.clone(),
+                            shape: g.shape,
+                            arrived: arrived.clone(),
+                            total: g.elements.len(),
+                        },
+                    }];
+                    if !self.collapsed_groups.contains(&g.base) {
+                        unit.extend(arrived.iter().map(|e| Row {
+                            name: e.clone(),
+                            kind: RowKind::Element,
+                        }));
+                    }
+                    units.push((pos, unit));
+                }
+                for n in data.traces.all_trace_names() {
+                    if data.traces.vectors.is_element(&n) {
+                        continue;
+                    }
+                    let pos = creation_index(&n);
+                    units.push((
+                        pos,
+                        vec![Row {
+                            name: n,
+                            kind: RowKind::Plain,
+                        }],
+                    ));
+                }
+                units.sort_by_key(|(pos, _)| *pos);
+                let rows: Vec<Row> = units.into_iter().flat_map(|(_, u)| u).collect();
+
+                /// Bulk action requested by a group header cell — applied
+                /// after the table where `scope_data` is reachable.
+                enum GroupAction {
+                    SetHidden { elements: Vec<TraceRef>, hide: bool },
+                }
 
                 struct TracesDelegate<'a> {
                     traces: &'a mut crate::data::traces::TracesCollection,
                     hover_out: &'a mut Option<Vec<TraceRef>>,
                     look_toggle: &'a mut Option<TraceRef>,
+                    look_group_toggle: &'a mut Option<TraceRef>,
                     drag_out: &'a mut Option<DragPayload>,
                     selection: &'a mut TraceSelection,
+                    collapsed: &'a mut std::collections::HashSet<TraceRef>,
+                    group_actions: &'a mut Vec<GroupAction>,
                     rows: Vec<Row>,
                 }
                 impl<'a> TracesDelegate<'a> {
@@ -294,6 +440,15 @@ impl Panel for TracesPanel {
                         } else {
                             items
                         }
+                    }
+
+                    /// `[i]` / `[r,c]` suffix of an element name for the
+                    /// indented display label.
+                    fn element_suffix(name: &TraceRef) -> &str {
+                        name.as_str()
+                            .rfind('[')
+                            .map(|i| &name.as_str()[i..])
+                            .unwrap_or_else(|| name.as_str())
                     }
                 }
                 impl<'a> TableDelegate for TracesDelegate<'a> {
@@ -332,7 +487,173 @@ impl Panel for TracesPanel {
                         if row >= self.rows.len() {
                             return;
                         }
-                        let r = &self.rows[row];
+                        let r = self.rows[row].clone();
+
+                        // Group header rows render their own cells.
+                        if let RowKind::Group {
+                            base,
+                            shape,
+                            arrived,
+                            total,
+                        } = &r.kind
+                        {
+                            let base = base.clone();
+                            let shape = *shape;
+                            let arrived = arrived.clone();
+                            let total = *total;
+                            match col {
+                                0 => {
+                                    // Collapse arrow.
+                                    ui.with_layout(
+                                        egui::Layout::centered_and_justified(
+                                            egui::Direction::LeftToRight,
+                                        ),
+                                        |ui| {
+                                            let icon = if self.collapsed.contains(&base) {
+                                                ICON_EXPAND_MORE
+                                            } else {
+                                                ICON_EXPAND_LESS
+                                            };
+                                            if ui
+                                                .add(
+                                                    egui::Label::new(icon.codepoint)
+                                                        .sense(egui::Sense::click()),
+                                                )
+                                                .on_hover_text("Collapse / expand group")
+                                                .clicked()
+                                            {
+                                                if !self.collapsed.remove(&base) {
+                                                    self.collapsed.insert(base.clone());
+                                                }
+                                            }
+                                        },
+                                    );
+                                }
+                                1 => {}
+                                2 => {
+                                    ui.add_space(4.0);
+                                    let label =
+                                        format!("{} ({}·{})", base, arrived.len(), shape.label());
+                                    let resp = ui
+                                        .add(
+                                            egui::Label::new(label)
+                                                .truncate()
+                                                .show_tooltip_when_elided(true)
+                                                .sense(egui::Sense::click_and_drag()),
+                                        )
+                                        .on_hover_text(format!(
+                                            "{} — {}/{} elements. Click to collapse, drag to a scope, \
+                                             ctrl+click to select all elements.",
+                                            base,
+                                            arrived.len(),
+                                            total
+                                        ));
+                                    if resp.hovered() {
+                                        *self.hover_out = Some(arrived.clone());
+                                    }
+                                    if resp.drag_started() || resp.dragged() {
+                                        *self.drag_out = Some(DragPayload {
+                                            items: arrived
+                                                .iter()
+                                                .cloned()
+                                                .map(DragItem::Trace)
+                                                .collect(),
+                                            origin_scope_id: None,
+                                        });
+                                        ui.output_mut(|o| {
+                                            o.cursor_icon = egui::CursorIcon::Grabbing
+                                        });
+                                    }
+                                    if resp.clicked() {
+                                        let mods = ui.input(|i| i.modifiers);
+                                        if mods.command {
+                                            // ctrl+click toggles whole-group selection.
+                                            let all_sel = arrived.iter().all(|e| {
+                                                self.selection.traces.contains(e)
+                                            });
+                                            if all_sel {
+                                                for e in &arrived {
+                                                    self.selection.traces.remove(e);
+                                                }
+                                            } else {
+                                                for e in &arrived {
+                                                    self.selection.traces.insert(e.clone());
+                                                }
+                                            }
+                                        } else if !self.collapsed.remove(&base) {
+                                            self.collapsed.insert(base.clone());
+                                        }
+                                    }
+                                }
+                                3 => {
+                                    // Eye: hide/show all arrived elements.
+                                    ui.with_layout(
+                                        egui::Layout::centered_and_justified(
+                                            egui::Direction::LeftToRight,
+                                        ),
+                                        |ui| {
+                                            let any_visible = arrived.iter().any(|e| {
+                                                self.traces
+                                                    .get_trace(e)
+                                                    .is_some_and(|t| t.look.visible)
+                                            });
+                                            let icon = if any_visible {
+                                                ICON_VISIBILITY
+                                            } else {
+                                                ICON_VISIBILITY_OFF
+                                            };
+                                            if ui
+                                                .add(
+                                                    egui::Label::new(icon.codepoint)
+                                                        .sense(egui::Sense::click()),
+                                                )
+                                                .on_hover_text(if any_visible {
+                                                    "Hide all elements"
+                                                } else {
+                                                    "Show all elements"
+                                                })
+                                                .clicked()
+                                            {
+                                                self.group_actions.push(GroupAction::SetHidden {
+                                                    elements: arrived.clone(),
+                                                    hide: any_visible,
+                                                });
+                                            }
+                                        },
+                                    );
+                                }
+                                4 => {
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .add(
+                                                egui::Label::new(ICON_PALETTE.codepoint)
+                                                    .sense(egui::Sense::click()),
+                                            )
+                                            .on_hover_text(
+                                                "Recolor group elements over the active palette",
+                                            )
+                                            .clicked()
+                                        {
+                                            self.traces.recolor_group(&arrived);
+                                        }
+                                        if ui
+                                            .add(
+                                                egui::Label::new(ICON_STYLE.codepoint)
+                                                    .sense(egui::Sense::click()),
+                                            )
+                                            .on_hover_text("Edit style for all elements")
+                                            .clicked()
+                                        {
+                                            *self.look_group_toggle = Some(base.clone());
+                                        }
+                                    });
+                                }
+                                _ => {}
+                            }
+                            return;
+                        }
+
                         // Precomputed here so the cell closures don't need to
                         // borrow `self` for `drag_items` (which would conflict
                         // with the mutable `drag_out`/`hover_out` captures).
@@ -410,9 +731,19 @@ impl Panel for TracesPanel {
                                     .get_trace(&r.name)
                                     .map(|tr| trace_tooltip(&r.name, &tr.info))
                                     .unwrap_or_else(|| r.name.0.clone());
+                                // Group elements show just their indented
+                                // `[i]` / `[r,c]` suffix; the header carries
+                                // the base name.
+                                let label = match &r.kind {
+                                    RowKind::Element { .. } => format!(
+                                        "   {}",
+                                        TracesDelegate::element_suffix(&r.name)
+                                    ),
+                                    _ => r.name.0.clone(),
+                                };
                                 let resp = ui
                                     .add(
-                                        egui::Label::new(r.name.0.clone())
+                                        egui::Label::new(label)
                                             .truncate()
                                             .show_tooltip_when_elided(true)
                                             .sense(egui::Sense::click_and_drag()),
@@ -532,15 +863,20 @@ impl Panel for TracesPanel {
                 {
                     let mut hover_tmp: Option<Vec<TraceRef>> = None;
                     let mut look_toggle_req: Option<TraceRef> = None;
+                    let mut look_group_req: Option<TraceRef> = None;
                     let mut drag_from_table: Option<DragPayload> = None;
+                    let mut group_actions: Vec<GroupAction> = Vec::new();
                     // Borrow traces mutably for the table drawing scope only.
                     let traces_ref = &mut *data.traces;
                     let mut delegate = TracesDelegate {
                         traces: traces_ref,
                         hover_out: &mut hover_tmp,
                         look_toggle: &mut look_toggle_req,
+                        look_group_toggle: &mut look_group_req,
                         drag_out: &mut drag_from_table,
                         selection: &mut self.selection,
+                        collapsed: &mut self.collapsed_groups,
+                        group_actions: &mut group_actions,
                         rows: rows_clone,
                     };
 
@@ -573,7 +909,31 @@ impl Panel for TracesPanel {
                             self.look_editor_trace = None;
                         } else {
                             self.look_editor_trace = Some(tn);
+                            self.look_editor_group = None;
+                            self.group_look_scratch = None;
                             self.hover_trace = None;
+                        }
+                    }
+                    if let Some(base) = look_group_req {
+                        if self.look_editor_group.as_deref() == Some(base.as_str()) {
+                            self.look_editor_group = None;
+                            self.group_look_scratch = None;
+                        } else {
+                            self.look_editor_group = Some(base);
+                            self.look_editor_trace = None;
+                            self.look_editor_xy_pair = None;
+                            self.group_look_scratch = None;
+                            self.hover_trace = None;
+                        }
+                    }
+
+                    // Apply bulk group actions — needs `scope_data`, which
+                    // the delegate can't reach.
+                    for action in group_actions {
+                        match action {
+                            GroupAction::SetHidden { elements, hide } => {
+                                Self::set_group_hidden(ui.ctx(), data, &elements, hide);
+                            }
                         }
                     }
                 }
@@ -678,6 +1038,43 @@ impl Panel for TracesPanel {
 }
 
 impl TracesPanel {
+    /// Hide/show every element of a group across all scopes — the same
+    /// write path as a legend eye toggle (`PlotMemory.hidden_items` for
+    /// egui + `legend_hidden_items` for volcano/observability).
+    pub fn set_group_hidden(
+        ctx: &egui::Context,
+        data: &mut LivePlotData<'_>,
+        elements: &[TraceRef],
+        hide: bool,
+    ) {
+        for el in elements {
+            crate::panels::scope_legend::set_trace_hidden_in_scope_memories(
+                ctx,
+                &mut data.scope_data,
+                el,
+                hide,
+            );
+            let item_id = crate::panels::scope_legend::trace_item_id(el);
+            for scope in data.scope_data.iter_mut() {
+                if hide {
+                    scope.legend_hidden_items.insert(item_id);
+                } else {
+                    scope.legend_hidden_items.remove(&item_id);
+                }
+            }
+        }
+    }
+
+    /// Collapse a vector/matrix group in the traces table.
+    pub fn collapse_group(&mut self, base: &TraceRef) {
+        self.collapsed_groups.insert(base.clone());
+    }
+
+    /// Expand a vector/matrix group in the traces table.
+    pub fn expand_group(&mut self, base: &TraceRef) {
+        self.collapsed_groups.remove(base);
+    }
+
     fn render_scope_assignments(&mut self, ui: &mut Ui, data: &mut LivePlotData<'_>) {
         let can_remove_scope = data.scope_data.len() > 1;
         if ui

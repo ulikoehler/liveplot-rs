@@ -1,11 +1,30 @@
 //! CAT-VEC — vector/matrix trace declaration and element ingestion.
 
-use liveplot::data::traces::TraceRef;
+use liveplot::data::data::{LivePlotData, LivePlotRequests};
+use liveplot::data::scope::ScopeData;
+use liveplot::data::traces::{TraceRef, TracesCollection};
+use liveplot::data::vector::VectorShape;
+use liveplot::panels::scope_legend::trace_item_id;
+use liveplot::panels::TracesPanel;
 
 use crate::harness::*;
 
 fn registry(bed: &TestBed) -> &liveplot::data::vector::VectorRegistry {
     &bed.harness.state().traces_data.vectors
+}
+
+fn make_live<'a>(
+    scopes: Vec<&'a mut ScopeData>,
+    traces: &'a mut TracesCollection,
+    requests: &'a mut LivePlotRequests,
+) -> LivePlotData<'a> {
+    LivePlotData {
+        scope_data: scopes,
+        traces,
+        pending_requests: requests,
+        event_ctrl: None,
+        settings_changed: false,
+    }
 }
 
 #[test]
@@ -91,4 +110,79 @@ fn unregister_vector_keeps_elements() {
         .get_points(&TraceRef::new("pos[0]"), false)
         .unwrap();
     assert_eq!(pts.len(), 1);
+}
+
+#[test]
+fn group_hide_all_writes_legend_state() {
+    let mut traces = TracesCollection::default();
+    traces.vectors.declare("pos", VectorShape::Vector(3));
+    let elements = traces
+        .vectors
+        .group(&TraceRef::new("pos"))
+        .unwrap()
+        .elements
+        .clone();
+    for el in &elements {
+        traces.get_trace_or_new(el);
+    }
+    let mut scope = ScopeData::default();
+    scope.plot_id = Some(egui::Id::new("vec_hide_plot"));
+    let mut requests = LivePlotRequests::default();
+    let ctx = egui::Context::default();
+
+    {
+        let mut live = make_live(vec![&mut scope], &mut traces, &mut requests);
+        TracesPanel::set_group_hidden(&ctx, &mut live, &elements, true);
+    }
+    for el in &elements {
+        // legend_hidden_items drives both the volcano path and
+        // observability; PlotMemory only exists after a real render so
+        // it can't be exercised without a harness.
+        assert!(
+            scope.legend_hidden_items.contains(&trace_item_id(el)),
+            "{el} not hidden"
+        );
+    }
+
+    {
+        let mut live = make_live(vec![&mut scope], &mut traces, &mut requests);
+        TracesPanel::set_group_hidden(&ctx, &mut live, &elements, false);
+    }
+    for el in &elements {
+        assert!(!scope.legend_hidden_items.contains(&trace_item_id(el)));
+    }
+}
+
+#[test]
+fn group_recolor_fans_out_over_palette() {
+    let mut traces = TracesCollection::default();
+    traces.vectors.declare("pos", VectorShape::Vector(3));
+    let elements = traces
+        .vectors
+        .group(&TraceRef::new("pos"))
+        .unwrap()
+        .elements
+        .clone();
+    for el in &elements {
+        traces.get_trace_or_new(el);
+    }
+
+    traces.recolor_group(&elements);
+
+    let palette = liveplot::color_scheme::global_palette();
+    for (i, el) in elements.iter().enumerate() {
+        let c = traces.get_trace(el).unwrap().look.color;
+        assert_eq!(c, palette[i % palette.len()], "{el} wrong palette slot");
+    }
+}
+
+#[test]
+fn collapse_state_lives_on_panel() {
+    let mut panel = TracesPanel::default();
+    let base = TraceRef::new("pos");
+    assert!(!panel.collapsed_groups.contains(&base));
+    panel.collapse_group(&base);
+    assert!(panel.collapsed_groups.contains(&base));
+    panel.expand_group(&base);
+    assert!(!panel.collapsed_groups.contains(&base));
 }
