@@ -36,9 +36,9 @@ pub fn make_test_bed_with(size: egui::Vec2) -> TestBed {
         .with_step_dt(1.0 / 60.0)
         .build_ui_state(
             move |ui, panel| {
-                liveplot::data::hotkeys::handle_hotkeys(panel, ui.ctx());
                 // Embedders' real pattern: apply external controllers
-                // (no-op when none are attached) then render.
+                // (no-op when none are attached) then render. Hotkeys are
+                // handled inside `update`.
                 panel.apply_controllers_embedded(ui.ctx());
                 panel.update(ui);
             },

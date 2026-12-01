@@ -14,7 +14,6 @@ use crate::controllers::{
 };
 use crate::data::data::LivePlotData;
 use crate::data::export;
-use crate::data::hotkeys as hotkey_helpers;
 use crate::data::traces::TraceRef;
 use crate::PlotCommand;
 
@@ -690,8 +689,8 @@ impl eframe::App for LivePlotApp {
             self.color_scheme_applied = true;
         }
 
-        // Process global hotkey bindings (panel toggles, pause/resume, etc.).
-        hotkey_helpers::handle_hotkeys(&mut self.main_panel, &ctx);
+        // Hotkeys are processed inside `main_panel.update` so embedded
+        // hosts get the same bindings.
 
         // Optional headline banner at the top of the window.
         if self.headline.is_some() || self.subheadline.is_some() {

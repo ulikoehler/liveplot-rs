@@ -226,6 +226,12 @@ impl LivePlotPanel {
     /// called by [`LivePlotApp::update`](super::LivePlotApp); in embedded mode the host
     /// application calls it directly (or via [`update_embedded`](Self::update_embedded)).
     pub fn update(&mut self, ui: &mut egui::Ui) {
+        // Global hotkeys (panel toggles, pause, fit, …) live here so
+        // embedded hosts get them too — previously only the standalone
+        // `LivePlotApp` called `handle_hotkeys`, so embedded panels
+        // silently ignored every binding.
+        crate::data::hotkeys::handle_hotkeys(self, ui.ctx());
+
         // Use `push_id` to ensure that all widgets created by this panel instance
         // stay isolated from other panels (critical for embedded tile dashboards).
         ui.push_id(self.panel_id, |ui| {

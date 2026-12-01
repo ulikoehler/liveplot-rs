@@ -186,6 +186,11 @@ fn main() -> eframe::Result<()> {
             viewport: egui::ViewportBuilder::default().with_maximized(true),
             ..NativeOptions::default()
         },
-        Box::new(|_cc| Ok(Box::new(app))),
+        Box::new(|cc| {
+            // Install the Material Symbols icon font — `run_liveplot`
+            // does this internally, embedded apps must do it themselves.
+            egui_material_icons::initialize(&cc.egui_ctx);
+            Ok(Box::new(app))
+        }),
     )
 }

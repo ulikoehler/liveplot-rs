@@ -120,9 +120,9 @@ application inside a deterministic `Harness`:
 * Virtual clock: `step_dt` per frame — deterministic animation/timing.
 
 `LivePlotPanel` (the `pub` widget inside `LivePlotApp`) is mounted directly
-via `Harness::new_ui_state` — no eframe window needed. We additionally call
-`hotkeys::handle_hotkeys` each frame so global shortcuts behave like the
-standalone app.
+via `Harness::new_ui_state` — no eframe window needed. `panel.update`
+handles global hotkeys internally, so shortcuts behave like the standalone
+app without any extra wiring.
 
 ### 2.2 Harness architecture
 

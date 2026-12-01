@@ -23,7 +23,6 @@ fn wgpu_bed() -> Option<TestBed> {
             .with_step_dt(1.0 / 60.0)
             .build_ui_state(
                 move |ui, panel| {
-                    liveplot::data::hotkeys::handle_hotkeys(panel, ui.ctx());
                     panel.apply_controllers_embedded(ui.ctx());
                     panel.update(ui);
                 },
