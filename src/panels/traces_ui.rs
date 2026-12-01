@@ -533,11 +533,9 @@ impl Panel for TracesPanel {
                                                 )
                                                 .on_hover_text("Collapse / expand group")
                                                 .clicked()
-                                            {
-                                                if !self.collapsed.remove(&base) {
+                                                && !self.collapsed.remove(&base) {
                                                     self.collapsed.insert(base.clone());
                                                 }
-                                            }
                                         },
                                     );
                                 }
@@ -761,7 +759,7 @@ impl Panel for TracesPanel {
                                 // `[i]` / `[r,c]` suffix; the header carries
                                 // the base name.
                                 let label = match &r.kind {
-                                    RowKind::Element { .. } => format!(
+                                    RowKind::Element => format!(
                                         "   {}",
                                         TracesDelegate::element_suffix(&r.name)
                                     ),

@@ -126,7 +126,7 @@ fn group_hide_all_writes_legend_state() {
         traces.get_trace_or_new(el);
     }
     let mut scope = ScopeData::default();
-    scope.plot_id = Some(egui::Id::new("vec_hide_plot"));
+    scope.plot_id = Some(egui::Id::unique("vec_hide_plot"));
     let mut requests = LivePlotRequests::default();
     let ctx = egui::Context::default();
 
