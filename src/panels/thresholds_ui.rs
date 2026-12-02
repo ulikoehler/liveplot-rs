@@ -306,6 +306,7 @@ impl Panel for ThresholdsPanel {
                 label,
                 color: def.look.color,
                 member_ids: Vec::new(),
+                parent: None,
             });
         }
     }

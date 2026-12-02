@@ -1324,6 +1324,7 @@ impl ScopePanel {
                     label: legend_label.clone(),
                     color: pair_look.color,
                     member_ids: Vec::new(),
+                    parent: None,
                 });
                 if pair_look.highlight_newest_point && pair_look.visible {
                     let last = *joined.last().unwrap();
@@ -1353,6 +1354,7 @@ impl ScopePanel {
                     label: legend_label.clone(),
                     color: tr.look.color,
                     member_ids: Vec::new(),
+                    parent: None,
                 });
                 if tr.look.highlight_newest_point && tr.look.visible {
                     if let Some(p) = traces
@@ -1890,6 +1892,7 @@ impl ScopePanel {
                         label: legend_label.clone(),
                         color: pair_look.color,
                         member_ids: Vec::new(),
+                        parent: None,
                     });
 
                     if let Some(hov) = &traces.hover_trace {
@@ -2066,6 +2069,7 @@ impl ScopePanel {
                             label: legend_label.clone(),
                             color: base_color,
                             member_ids: Vec::new(),
+                            parent: None,
                         });
                         let line = Line::new(name.clone(), pts_vec)
                             .color(Color32::from_rgba_unmultiplied(
@@ -2176,6 +2180,7 @@ impl ScopePanel {
                         label: legend_label.clone(),
                         color: base_color,
                         member_ids: Vec::new(),
+                        parent: None,
                     });
                     if !volcano_ok {
                         plot_ui.line(line);

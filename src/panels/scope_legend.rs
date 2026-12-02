@@ -32,16 +32,21 @@ pub struct LegendEntryData {
     /// checked only when *all* members are visible; unchecking hides every
     /// member.
     pub member_ids: Vec<egui_plot::ItemId>,
+    /// For member rows folded under a group header: the header's synthetic
+    /// item id. `None` for top-level entries. Member rows only render while
+    /// the header is expanded; their own id still drives hide/show.
+    pub parent: Option<egui_plot::ItemId>,
 }
 
-/// Fold declared vector/matrix group elements into single legend rows.
+/// Fold declared vector/matrix group elements into tree entries.
 ///
-/// For every declared group with ≥2 element entries in `entries`, the
-/// member rows are replaced by one header row (`base (n)`) inserted at the
-/// position of the first member. The header's `member_ids` drive bulk
-/// hide/show in [`render_scope_legend`]. Groups with fewer than two
-/// members present are left untouched so single elements keep their own
-/// row.
+/// For every declared group with ≥2 element entries in `entries`, a header
+/// row (`base (shape)`) is inserted at the position of the first member,
+/// followed by the member rows themselves — each marked with `parent` set
+/// to the header's synthetic id so the renderer can collapse/indent them.
+/// The header's `member_ids` drive bulk hide/show in
+/// [`render_scope_legend`]. Groups with fewer than two members present are
+/// left untouched so single elements keep their own row.
 pub fn group_vector_legend_entries(
     entries: &mut Vec<LegendEntryData>,
     vectors: &crate::data::vector::VectorRegistry,
@@ -76,32 +81,50 @@ pub fn group_vector_legend_entries(
     }
     let mut member_ids: HashMap<crate::data::traces::TraceRef, Vec<egui_plot::ItemId>> =
         HashMap::new();
-    for (e, b) in entries.iter().zip(&base_of) {
+    let mut member_idx: HashMap<crate::data::traces::TraceRef, Vec<usize>> = HashMap::new();
+    for (i, (e, b)) in entries.iter().zip(&base_of).enumerate() {
         if let Some(b) = b {
             member_ids.entry(b.clone()).or_default().push(e.id);
+            member_idx.entry(b.clone()).or_default().push(i);
         }
     }
     member_ids.retain(|_, v| v.len() >= 2);
+    member_idx.retain(|b, _| member_ids.contains_key(b));
     if member_ids.is_empty() {
         return;
     }
-    let mut out = Vec::with_capacity(entries.len());
+    let src: Vec<LegendEntryData> = std::mem::take(entries);
+    let mut out = Vec::with_capacity(src.len());
     let mut emitted: HashSet<crate::data::traces::TraceRef> = HashSet::new();
-    for (e, b) in entries.drain(..).zip(base_of) {
-        match b {
-            Some(base) if member_ids.contains_key(&base) => {
+    for (i, e) in src.iter().enumerate() {
+        match &base_of[i] {
+            Some(base) if member_ids.contains_key(base) => {
                 if emitted.insert(base.clone()) {
-                    let ids = member_ids[&base].clone();
+                    let header_id =
+                        egui_plot::ItemId::new(("liveplot_vec_group", &base.0));
+                    let label = vectors
+                        .group(base)
+                        .map(|g| format!("{} ({})", base.0, g.shape.label()))
+                        .unwrap_or_else(|| {
+                            format!("{} ({})", base.0, member_ids[base].len())
+                        });
                     out.push(LegendEntryData {
-                        id: egui_plot::ItemId::new(("liveplot_vec_group", &base.0)),
-                        label: format!("{} ({})", base.0, ids.len()),
+                        id: header_id,
+                        label,
                         color: e.color,
-                        member_ids: ids,
+                        member_ids: member_ids[base].clone(),
+                        parent: None,
                     });
+                    for &mi in &member_idx[base] {
+                        let mut m = src[mi].clone();
+                        m.parent = Some(header_id);
+                        out.push(m);
+                    }
                 }
-                // Member rows are dropped — the header replaces them.
+                // Member rows are emitted with the header — skip the
+                // original slot.
             }
-            _ => out.push(e),
+            _ => out.push(e.clone()),
         }
     }
     *entries = out;
@@ -119,24 +142,45 @@ pub fn entry_item_ids(entry: &LegendEntryData) -> Vec<egui_plot::ItemId> {
 
 /// Right-click isolate: hide every legend entry except `hovered_id`, or
 /// clear `hidden` entirely when only that entry is currently visible.
-/// Group rows hide/show all of their member ids.
+/// Group headers keep their member rows visible; member rows isolate
+/// individually.
 pub fn isolate_legend_entry<S: std::hash::BuildHasher>(
     entries: &[LegendEntryData],
     hovered_id: egui_plot::ItemId,
     hidden: &mut std::collections::HashSet<egui_plot::ItemId, S>,
 ) {
     let hovered_idx = entries.iter().position(|e| e.id == hovered_id);
+    // A hovered group header keeps its member rows; a hovered member row
+    // is just itself.
+    let is_kept = |i: usize, e: &LegendEntryData| {
+        Some(i) == hovered_idx || e.parent == Some(hovered_id)
+    };
+    // Ids allowed to stay visible: the hovered entry's controlled ids plus
+    // the kept member rows' own ids.
+    let mut keep: std::collections::HashSet<egui_plot::ItemId> =
+        std::collections::HashSet::new();
+    if let Some(i) = hovered_idx {
+        keep.extend(entry_item_ids(&entries[i]));
+    }
+    for e in entries.iter().filter(|e| e.parent == Some(hovered_id)) {
+        keep.extend(entry_item_ids(e));
+    }
     let is_isolated = entries.iter().enumerate().all(|(i, e)| {
-        Some(i) == hovered_idx
+        is_kept(i, e)
             || entry_item_ids(e)
                 .iter()
-                .all(|id| hidden.contains(id))
+                .all(|id| hidden.contains(id) || keep.contains(id))
     });
     hidden.clear();
     if !is_isolated {
         for (i, e) in entries.iter().enumerate() {
-            if Some(i) != hovered_idx {
-                hidden.extend(entry_item_ids(e));
+            if is_kept(i, e) {
+                continue;
+            }
+            for id in entry_item_ids(e) {
+                if !keep.contains(&id) {
+                    hidden.insert(id);
+                }
             }
         }
     }
@@ -259,6 +303,19 @@ pub fn render_scope_legend(
     let max_height = (legend_rect.height() - 16.0).max(24.0);
     let max_width = (legend_rect.width() * 0.75).max(40.0);
 
+    // Tree expansion state: collapsed group-header ids, kept in egui temp
+    // data keyed by the scope salt. Groups default to expanded. Member
+    // rows render only while their header is expanded; group headers get
+    // a chevron showing the expansion state.
+    let collapsed_key =
+        egui::Id::unique(("liveplot_legend_collapsed", salt));
+    let mut collapsed: std::collections::HashSet<egui_plot::ItemId> = ui
+        .ctx()
+        .data_mut(|d| {
+            d.get_temp::<std::collections::HashSet<egui_plot::ItemId>>(collapsed_key)
+                .unwrap_or_default()
+        });
+
     // Group rows are checked only while every member id is visible.
     let mut checked: Vec<bool> = entries
         .iter()
@@ -308,7 +365,19 @@ pub fn render_scope_legend(
                     ui.set_max_width(max_width);
                     let font_id = TextStyle::Body.resolve(ui.style());
                     for entry in entries {
-                        legend_entry_ui(ui, &entry.label, entry.color, true, &font_id);
+                        if entry.parent.is_some_and(|p| collapsed.contains(&p)) {
+                            continue;
+                        }
+                        legend_entry_ui(
+                            ui,
+                            &entry.label,
+                            entry.color,
+                            true,
+                            &font_id,
+                            entry.parent.is_some(),
+                            (!entry.member_ids.is_empty())
+                                .then(|| !collapsed.contains(&entry.id)),
+                        );
                     }
                 });
         })
@@ -337,11 +406,46 @@ pub fn render_scope_legend(
                 let font_id = TextStyle::Body.resolve(ui.style());
                 let mut focus: Option<usize> = None;
                 for (i, entry) in entries.iter().enumerate() {
-                    let response =
-                        legend_entry_ui(ui, &entry.label, entry.color, checked[i], &font_id);
-                    checked[i] ^= response.clicked_by(PointerButton::Primary);
+                    if entry.parent.is_some_and(|p| collapsed.contains(&p)) {
+                        continue;
+                    }
+                    let is_group = !entry.member_ids.is_empty();
+                    let (response, chev_zone) = legend_entry_ui(
+                        ui,
+                        &entry.label,
+                        entry.color,
+                        checked[i],
+                        &font_id,
+                        entry.parent.is_some(),
+                        is_group.then(|| !collapsed.contains(&entry.id)),
+                    );
                     if response.hovered() {
                         result.hovered_item = Some(entry.id);
+                    }
+                    if response.clicked_by(PointerButton::Primary) {
+                        // The outer ~14px strip is the expand/collapse
+                        // chevron on group headers; the rest toggles
+                        // visibility (all members for a header).
+                        let pos = response
+                            .interact_pointer_pos()
+                            .or_else(|| ui.input(|inp| inp.pointer.interact_pos()));
+                        let on_chevron = chev_zone
+                            .zip(pos)
+                            .is_some_and(|(z, p)| z.contains(p));
+                        if on_chevron {
+                            if !collapsed.remove(&entry.id) {
+                                collapsed.insert(entry.id);
+                            }
+                        } else {
+                            checked[i] = !checked[i];
+                            if is_group {
+                                for (j, e2) in entries.iter().enumerate() {
+                                    if e2.parent == Some(entry.id) {
+                                        checked[j] = checked[i];
+                                    }
+                                }
+                            }
+                        }
                     }
                     // Alt-click isolates one entry (same as egui_plot).
                     if response.clicked() && ui.input(|r| r.modifiers.alt) {
@@ -349,52 +453,68 @@ pub fn render_scope_legend(
                     }
                 }
                 if let Some(fi) = focus {
-                    // If only the focus entry is visible, re-show everything.
+                    // Isolating a group header keeps its member rows;
+                    // other entries hide. If only the focus entry (plus
+                    // its children) is visible, re-show everything.
+                    let fid = entries[fi].id;
+                    let keep = |i: usize| {
+                        i == fi || entries[i].parent == Some(fid)
+                    };
                     let only_visible = entries
                         .iter()
                         .enumerate()
-                        .all(|(i, _)| !checked[i] || i == fi);
+                        .all(|(i, _)| keep(i) || !checked[i]);
                     for (i, c) in checked.iter_mut().enumerate() {
-                        *c = only_visible || i == fi;
+                        *c = only_visible || keep(i);
                     }
                 }
             });
     });
     result.rect = Some(frame_resp.response.rect);
 
-    // Unchecked group rows hide every member; member entries themselves
-    // were folded into the header by `group_vector_legend_entries`, so no
-    // per-member row competes with the bulk state.
+    // Persist expansion state for next frame.
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(collapsed_key, collapsed));
+
+    // Unchecked leaf rows hide their item id. Group headers emit nothing:
+    // their member rows carry the per-element hidden state (a header click
+    // propagates to every member's `checked`), so partial visibility
+    // survives across frames.
     result.hidden_items = entries
         .iter()
         .zip(checked.iter())
         .flat_map(|(e, c)| {
-            if *c {
+            if *c || !e.member_ids.is_empty() {
                 Vec::new()
-            } else if e.member_ids.is_empty() {
-                vec![e.id]
             } else {
-                e.member_ids.clone()
+                vec![e.id]
             }
         })
         .collect();
     Some(result)
 }
 
-/// Single legend row: color dot + label, styled like egui_plot's `LegendEntry`.
+/// Single legend row: optional tree chevron, color dot + label, styled
+/// like egui_plot's `LegendEntry`. `indent` shifts the content inwards for
+/// member rows; `chevron = Some(expanded)` draws the expand triangle on
+/// group headers and reserves its click zone (returned as the second tuple
+/// element, `None` for non-header rows).
 fn legend_entry_ui(
     ui: &mut Ui,
     label: &str,
     color: Color32,
     checked: bool,
     font_id: &egui::FontId,
-) -> Response {
+    indent: bool,
+    chevron: Option<bool>,
+) -> (Response, Option<Rect>) {
     let galley =
         ui.fonts_mut(|f| f.layout_delayed_color(label.to_owned(), font_id.clone(), f32::INFINITY));
 
     let icon_size = galley.size().y;
     let icon_spacing = icon_size / 5.0;
-    let total_extra = vec2(icon_size + icon_spacing, 0.0);
+    let extra = (indent as u32 + chevron.is_some() as u32) as f32 * 14.0;
+    let total_extra = vec2(icon_size + icon_spacing + extra, 0.0);
     let desired_size = total_extra + galley.size();
 
     let (rect, response) = ui.allocate_exact_size(desired_size, Sense::click());
@@ -402,10 +522,22 @@ fn legend_entry_ui(
     let visuals = ui.style().interact(&response);
     let label_on_the_left = ui.layout().horizontal_placement() == Align::RIGHT;
 
-    let icon_position_x = if label_on_the_left {
-        rect.right() - icon_size / 2.0
+    let (icon_position_x, text_position_x, chev_zone) = if label_on_the_left {
+        let right = rect.right() - extra;
+        let icon_x = right - icon_size / 2.0;
+        let text_x = icon_x - icon_size / 2.0 - icon_spacing - galley.size().x;
+        let zone = chevron.map(|_| {
+            Rect::from_min_max(pos2(rect.right() - 14.0, rect.top()), rect.max)
+        });
+        (icon_x, text_x, zone)
     } else {
-        rect.left() + icon_size / 2.0
+        let left = rect.left() + extra;
+        let icon_x = left + icon_size / 2.0;
+        let text_x = left + icon_size + icon_spacing;
+        let zone = chevron.map(|_| {
+            Rect::from_min_max(rect.min, pos2(rect.left() + 14.0, rect.bottom()))
+        });
+        (icon_x, text_x, zone)
     };
     let icon_position = pos2(icon_position_x, rect.center().y);
     let icon_rect = Rect::from_center_size(icon_position, vec2(icon_size, icon_size));
@@ -432,15 +564,34 @@ fn legend_entry_ui(
         ));
     }
 
-    let text_position_x = if label_on_the_left {
-        rect.right() - icon_size - icon_spacing - galley.size().x
-    } else {
-        rect.left() + icon_size + icon_spacing
-    };
+    if let (Some(expanded), Some(zone)) = (chevron, chev_zone) {
+        // Small filled triangle: right when collapsed, down when expanded.
+        let cx = zone.center().x;
+        let cy = zone.center().y;
+        let tri = if expanded {
+            vec![
+                pos2(cx - 4.0, cy - 2.0),
+                pos2(cx + 4.0, cy - 2.0),
+                pos2(cx, cy + 3.0),
+            ]
+        } else {
+            vec![
+                pos2(cx - 3.0, cy - 4.0),
+                pos2(cx - 3.0, cy + 4.0),
+                pos2(cx + 4.0, cy),
+            ]
+        };
+        painter.add(Shape::convex_polygon(
+            tri,
+            visuals.text_color(),
+            egui::Stroke::NONE,
+        ));
+    }
+
     let text_position = pos2(text_position_x, rect.center().y - 0.5 * galley.size().y);
     painter.galley(text_position, galley, visuals.text_color());
 
-    response
+    (response, chev_zone)
 }
 
 #[cfg(test)]
@@ -454,11 +605,12 @@ mod tests {
             label: name.to_string(),
             color: Color32::WHITE,
             member_ids: Vec::new(),
+            parent: None,
         }
     }
 
     #[test]
-    fn group_rows_fold_elements_into_header() {
+    fn group_rows_fold_elements_into_tree() {
         let mut vectors = VectorRegistry::default();
         vectors.declare("pos", VectorShape::Vector(3));
         vectors.declare("m", VectorShape::Matrix { rows: 2, cols: 2 });
@@ -482,14 +634,29 @@ mod tests {
             vec![
                 "plain",
                 "pos (3)",
-                "m (4)",
+                "pos[0]",
+                "pos[1]",
+                "pos[2]",
+                "m (2×2)",
+                "m[0,0]",
+                "m[0,1]",
+                "m[1,0]",
+                "m[1,1]",
                 "other",
             ]
         );
+        // Headers carry member_ids; member rows point back via parent.
         assert_eq!(entries[1].member_ids.len(), 3);
-        assert_eq!(entries[2].member_ids.len(), 4);
-        // Group ids are synthetic — member hiding flows through member_ids.
-        assert!(entries[1].member_ids.contains(&trace_item_id(&TraceRef::new("pos[0]"))));
+        assert_eq!(entries[5].member_ids.len(), 4);
+        let pos_header = entries[1].id;
+        for m in &entries[2..5] {
+            assert_eq!(m.parent, Some(pos_header));
+            assert!(m.member_ids.is_empty());
+        }
+        assert!(entries[1]
+            .member_ids
+            .contains(&trace_item_id(&TraceRef::new("pos[0]"))));
+        assert!(entries.iter().all(|e| e.parent.is_none() || e.parent == Some(pos_header) || e.parent == Some(entries[5].id)));
     }
 
     #[test]
@@ -500,7 +667,7 @@ mod tests {
         let mut entries = vec![entry("plain"), entry("solo[0]")];
         group_vector_legend_entries(&mut entries, &vectors);
         assert_eq!(entries.len(), 2);
-        assert!(entries.iter().all(|e| e.member_ids.is_empty()));
+        assert!(entries.iter().all(|e| e.member_ids.is_empty() && e.parent.is_none()));
 
         // Undeclared names and pair ids never fold.
         let vectors = VectorRegistry::default();
@@ -515,7 +682,8 @@ mod tests {
         vectors.declare("pos", VectorShape::Vector(2));
         let mut entries = vec![entry("plain"), entry("pos[0]"), entry("pos[1]")];
         group_vector_legend_entries(&mut entries, &vectors);
-        assert_eq!(entries.len(), 2);
+        // plain, header, pos[0], pos[1]
+        assert_eq!(entries.len(), 4);
         let group_id = entries[1].id;
 
         let mut hidden = std::collections::HashSet::new();
@@ -527,6 +695,25 @@ mod tests {
 
         // Isolate again → everything cleared.
         isolate_legend_entry(&entries, group_id, &mut hidden);
+        assert!(hidden.is_empty());
+    }
+
+    #[test]
+    fn isolate_member_row_hides_siblings() {
+        let mut vectors = VectorRegistry::default();
+        vectors.declare("pos", VectorShape::Vector(3));
+        let mut entries = vec![entry("plain"), entry("pos[0]"), entry("pos[1]"), entry("pos[2]")];
+        group_vector_legend_entries(&mut entries, &vectors);
+        // Isolate member pos[1] → only it stays visible.
+        let member_id = entries[3].id; // pos[1] member row
+        let mut hidden = std::collections::HashSet::new();
+        isolate_legend_entry(&entries, member_id, &mut hidden);
+        assert!(hidden.contains(&trace_item_id(&TraceRef::new("plain"))));
+        assert!(!hidden.contains(&trace_item_id(&TraceRef::new("pos[1]"))));
+        assert!(hidden.contains(&trace_item_id(&TraceRef::new("pos[0]"))));
+        assert!(hidden.contains(&trace_item_id(&TraceRef::new("pos[2]"))));
+        // Toggle again → cleared.
+        isolate_legend_entry(&entries, member_id, &mut hidden);
         assert!(hidden.is_empty());
     }
 }

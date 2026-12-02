@@ -904,6 +904,7 @@ impl Panel for MeasurementPanel {
                 label: m.name.clone(),
                 color: Color32::TRANSPARENT,
                 member_ids: Vec::new(),
+                parent: None,
             });
         }
         for marker in &self.markers {
@@ -915,6 +916,7 @@ impl Panel for MeasurementPanel {
                 label: marker.name.clone(),
                 color: marker.color,
                 member_ids: Vec::new(),
+                parent: None,
             });
         }
     }

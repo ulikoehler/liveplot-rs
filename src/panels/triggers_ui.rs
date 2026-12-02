@@ -261,6 +261,7 @@ impl Panel for TriggersPanel {
                 label,
                 color: trig.look.color,
                 member_ids: Vec::new(),
+                parent: None,
             });
         }
     }
