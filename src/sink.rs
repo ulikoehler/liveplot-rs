@@ -168,6 +168,19 @@ impl PlotSink {
         )
     }
 
+    /// Declare a vector or matrix group of any [`VectorShape`] and
+    /// register every element trace — the shape-generic form of
+    /// [`create_vector_trace`](Self::create_vector_trace) and
+    /// [`create_matrix_trace`](Self::create_matrix_trace).
+    pub fn create_vector_group<S: Into<String>>(
+        &self,
+        name: S,
+        shape: crate::data::vector::VectorShape,
+        info: Option<S>,
+    ) -> VectorTrace {
+        self.create_shaped_vector(name, shape, info)
+    }
+
     fn create_shaped_vector<S: Into<String>>(
         &self,
         name: S,

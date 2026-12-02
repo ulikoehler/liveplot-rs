@@ -20,6 +20,16 @@ pub enum VectorShape {
 }
 
 impl VectorShape {
+    /// Shorthand for `VectorShape::Vector(n)`.
+    pub fn vector(n: usize) -> Self {
+        VectorShape::Vector(n)
+    }
+
+    /// Shorthand for `VectorShape::Matrix { rows, cols }`.
+    pub fn matrix(rows: usize, cols: usize) -> Self {
+        VectorShape::Matrix { rows, cols }
+    }
+
     /// Total declared element count.
     pub fn len(&self) -> usize {
         match *self {

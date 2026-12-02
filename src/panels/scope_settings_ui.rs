@@ -186,6 +186,7 @@ impl TraceSelection {
     }
 }
 
+#[derive(Default)]
 pub struct ScopeSettingsResponse {
     pub type_changed: bool,
     pub scope_changed: bool,
@@ -242,6 +243,9 @@ pub struct ScopeSettingsUiPanel {
     /// can't widen the panel in a feedback loop (row overflow → wider
     /// `available_width` → wider cells → repeat).
     last_time_scope_width: HashMap<usize, f32>,
+    /// Scope ids collapsed to a slim header row in the traces sidebar.
+    /// Dropping traces onto a collapsed scope appends them to its end.
+    pub collapsed_scopes: HashSet<usize>,
 }
 
 fn trace_tooltip(traces_collection: &TracesCollection, trace: &TraceRef) -> String {
@@ -278,6 +282,31 @@ impl ScopeSettingsUiPanel {
         let is_renaming = self.renaming_scope_id == Some(scope_id);
 
         ui.horizontal(|ui| {
+            let collapsed = self.collapsed_scopes.contains(&scope_id);
+            let collapse_icon = if collapsed {
+                ICON_EXPAND_MORE
+            } else {
+                ICON_EXPAND_LESS
+            };
+            if ui
+                .add(
+                    egui::Label::new(collapse_icon.codepoint)
+                        .sense(egui::Sense::click()),
+                )
+                .on_hover_text(if collapsed {
+                    "Expand scope"
+                } else {
+                    "Collapse scope"
+                })
+                .clicked()
+            {
+                if collapsed {
+                    self.collapsed_scopes.remove(&scope_id);
+                } else {
+                    self.collapsed_scopes.insert(scope_id);
+                }
+            }
+
             if is_renaming {
                 if self.rename_buffer.is_empty() {
                     self.rename_buffer = scope.name.clone();
@@ -1572,6 +1601,58 @@ impl ScopeSettingsUiPanel {
         (after != before, dropped_payload)
     }
 
+    /// Slim one-line rendering for a collapsed scope: expand toggle, name,
+    /// member count, and a drop zone.  Dropped traces are appended to the
+    /// scope's end (`assign_new_traces` re-forms XY pairs consecutively).
+    fn render_collapsed_scope(
+        &mut self,
+        ui: &mut Ui,
+        scope: &mut ScopeData,
+        global_dragging: &mut Option<DragPayload>,
+        traces_collection: &mut TracesCollection,
+        selection: &mut TraceSelection,
+    ) -> ScopeSettingsResponse {
+        let mut resp = ScopeSettingsResponse::default();
+        let scope_id = scope.id;
+        ui.horizontal(|ui| {
+            if ui
+                .add(
+                    egui::Label::new(ICON_EXPAND_MORE.codepoint)
+                        .sense(egui::Sense::click()),
+                )
+                .on_hover_text("Expand scope")
+                .clicked()
+            {
+                self.collapsed_scopes.remove(&scope_id);
+            }
+            ui.label(egui::RichText::new(scope.name.clone()).strong());
+            let n = scope.trace_order.len();
+            ui.weak(format!("({n} {})", if n == 1 { "trace" } else { "traces" }));
+        });
+
+        let dragging = global_dragging.as_ref();
+        let drag_active = dragging.is_some();
+        if let Some(payload) = Self::render_drop_slot(
+            ui,
+            ("collapsed_scope", scope_id),
+            dragging,
+            drag_active,
+            "Drop traces — added to end",
+        ) {
+            let refs = payload.trace_refs();
+            if let Some(src) = payload.origin_scope_id {
+                if src != scope_id {
+                    resp.moved_from_scope = Some((src, refs.clone()));
+                }
+            }
+            scope.assign_new_traces(refs, traces_collection);
+            *global_dragging = None;
+            selection.clear();
+            resp.scope_changed = true;
+        }
+        resp
+    }
+
     /// Render a complete scope assignment block: header/settings + either trace list (time) or
     /// X/Y pairing UI (XY).
     pub fn render_scope_assignment(
@@ -1589,6 +1670,17 @@ impl ScopeSettingsUiPanel {
             xy_pair_look_editor_out,
             selection,
         } = args;
+
+        if self.collapsed_scopes.contains(&scope.id) {
+            return self.render_collapsed_scope(
+                ui,
+                scope,
+                global_dragging,
+                traces_collection,
+                selection,
+            );
+        }
+
         let mut resp = self.render_scope_settings(ui, scope, can_remove_scope, pending);
         let mut scope_changed = false;
 

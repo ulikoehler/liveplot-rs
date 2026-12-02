@@ -425,6 +425,7 @@ impl Panel for TracesPanel {
                     /// Declared vector/matrix group header.
                     Group {
                         base: TraceRef,
+                        shape: crate::data::vector::VectorShape,
                         /// Declared elements that currently exist.
                         arrived: Vec<TraceRef>,
                         total: usize,
@@ -462,6 +463,7 @@ impl Panel for TracesPanel {
                         name: g.base.clone(),
                         kind: RowKind::Group {
                             base: g.base.clone(),
+                            shape: g.shape,
                             arrived: arrived.clone(),
                             total: g.elements.len(),
                         },
@@ -580,12 +582,13 @@ impl Panel for TracesPanel {
                         // Group header rows render their own cells.
                         if let RowKind::Group {
                             base,
+                            shape,
                             arrived,
                             total,
-                            ..
                         } = &r.kind
                         {
                             let base = base.clone();
+                            let shape = *shape;
                             let arrived = arrived.clone();
                             let total = *total;
                             match col {
@@ -618,9 +621,15 @@ impl Panel for TracesPanel {
                                 2 => {
                                     ui.add_space(4.0);
                                     let label = if arrived.len() == total {
-                                        format!("{} ({})", base, total)
+                                        format!("{} ({})", base, shape.label())
                                     } else {
-                                        format!("{} ({}/{})", base, arrived.len(), total)
+                                        format!(
+                                            "{} ({}, {}/{})",
+                                            base,
+                                            shape.label(),
+                                            arrived.len(),
+                                            total
+                                        )
                                     };
                                     let resp = ui
                                         .add(
