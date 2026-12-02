@@ -747,9 +747,64 @@ impl ScopeSettingsUiPanel {
                                             });
 
                                             if let Some(colors) = color_chooser.as_mut() {
-                                                if let Some(slot_color) = colors.get_mut(idx) {
-                                                    ui.color_edit_button_srgba(slot_color)
-                                                        .on_hover_text("Change color");
+                                                let cur = colors
+                                                    .get(idx)
+                                                    .map(|s| **s)
+                                                    .unwrap_or(Color32::WHITE);
+                                                let mut c = cur;
+                                                let resp = ui
+                                                    .color_edit_button_srgba(&mut c)
+                                                    .on_hover_text("Change color");
+                                                if resp.changed() {
+                                                    // Editing a selected row
+                                                    // recolors the whole
+                                                    // selection; an
+                                                    // unselected row edits
+                                                    // only itself.
+                                                    let targets: Vec<TraceRef> =
+                                                        if selection.traces.len() > 1
+                                                            && selection.traces.contains(t)
+                                                        {
+                                                            selection.traces.iter().cloned().collect()
+                                                        } else {
+                                                            vec![t.clone()]
+                                                        };
+                                                    // In-list rows go through
+                                                    // the slot colors (written
+                                                    // back to `look.color`
+                                                    // after render); all
+                                                    // targets are also written
+                                                    // directly so members of
+                                                    // other lists update.
+                                                    for (pos, bt) in
+                                                        before.iter().enumerate()
+                                                    {
+                                                        let Some(bt) = bt else {
+                                                            continue;
+                                                        };
+                                                        if !targets.contains(bt) {
+                                                            continue;
+                                                        }
+                                                        if let Some(s) =
+                                                            colors.get_mut(pos)
+                                                        {
+                                                            **s = c;
+                                                        }
+                                                        if let Some(tr) =
+                                                            traces_collection
+                                                                .get_trace_mut(bt)
+                                                        {
+                                                            tr.look.color = c;
+                                                        }
+                                                    }
+                                                    for tt in &targets {
+                                                        if let Some(tr) =
+                                                            traces_collection
+                                                                .get_trace_mut(tt)
+                                                        {
+                                                            tr.look.color = c;
+                                                        }
+                                                    }
                                                 }
                                             }
 
@@ -783,7 +838,27 @@ impl ScopeSettingsUiPanel {
                                                         .on_hover_text("Remove")
                                                         .clicked()
                                                     {
-                                                        removed.insert(t.clone());
+                                                        // Removing a selected
+                                                        // row removes the whole
+                                                        // selection from this
+                                                        // list; an unselected
+                                                        // row removes only
+                                                        // itself.
+                                                        let targets: Vec<TraceRef> =
+                                                            if selection.traces.len() > 1
+                                                                && selection
+                                                                    .traces
+                                                                    .contains(t)
+                                                            {
+                                                                selection
+                                                                    .traces
+                                                                    .iter()
+                                                                    .cloned()
+                                                                    .collect()
+                                                            } else {
+                                                                vec![t.clone()]
+                                                            };
+                                                        removed.extend(targets);
                                                     }
                                                     if open_look_editor.is_some()
                                                         && ui
@@ -1042,6 +1117,10 @@ impl ScopeSettingsUiPanel {
         let mut dropped_payload: Option<(usize, DragPayload)> = None;
         let mut sel_click: Option<(usize, TraceRef, egui::Modifiers)> = None;
         let mut own_drag: Option<DragPayload> = None;
+        // Bulk cell clears collected from multi-selected rows (applied
+        // after the dnd pass, like `removed` in render_trace_list).
+        let mut removed_x: HashSet<TraceRef> = HashSet::new();
+        let mut removed_y: HashSet<TraceRef> = HashSet::new();
 
         let mut drag_active = global_dragging.is_some();
         let mut dragging_payload: Option<DragPayload> = global_dragging.clone();
@@ -1201,7 +1280,23 @@ impl ScopeSettingsUiPanel {
                                                             .on_hover_text("Remove X")
                                                             .clicked()
                                                         {
-                                                            *x = None;
+                                                            // Multi-select: clear the
+                                                            // X cell of every pair whose
+                                                            // X is selected.
+                                                            if selection.traces.len() > 1
+                                                                && selection
+                                                                    .traces
+                                                                    .contains(t)
+                                                            {
+                                                                removed_x.extend(
+                                                                    selection
+                                                                        .traces
+                                                                        .iter()
+                                                                        .cloned(),
+                                                                );
+                                                            } else {
+                                                                *x = None;
+                                                            }
                                                         }
                                                     }
                                                     None => {
@@ -1261,7 +1356,20 @@ impl ScopeSettingsUiPanel {
                                                             .on_hover_text("Remove Y")
                                                             .clicked()
                                                         {
-                                                            *y = None;
+                                                            if selection.traces.len() > 1
+                                                                && selection
+                                                                    .traces
+                                                                    .contains(t)
+                                                            {
+                                                                removed_y.extend(
+                                                                    selection
+                                                                        .traces
+                                                                        .iter()
+                                                                        .cloned(),
+                                                                );
+                                                            } else {
+                                                                *y = None;
+                                                            }
                                                         }
                                                     }
                                                     None => {
@@ -1420,6 +1528,18 @@ impl ScopeSettingsUiPanel {
                 }
             });
         });
+
+        // Apply bulk cell clears collected from multi-selected rows.
+        if !removed_x.is_empty() || !removed_y.is_empty() {
+            for (px, py, _) in pairs.iter_mut() {
+                if px.as_ref().is_some_and(|t| removed_x.contains(t)) {
+                    *px = None;
+                }
+                if py.as_ref().is_some_and(|t| removed_y.contains(t)) {
+                    *py = None;
+                }
+            }
+        }
 
         // Drop empty rows and apply pending drops.
         pairs.retain(|(x, y, _)| x.is_some() || y.is_some());
@@ -1748,5 +1868,34 @@ mod tests {
         // Row 1 lost its only... c moved out; d remains.
         assert_eq!(pairs[1].0, None);
         assert_eq!(pairs[1].1, Some(tref("d")));
+    }
+
+    #[test]
+    fn shift_select_range_spans_anchor_to_click() {
+        let key = TraceListKey::Table;
+        let ordered = ["a", "b", "c", "d"]
+            .iter()
+            .map(|n| tref(n))
+            .collect::<Vec<_>>();
+        let set = |names: &[&str]| -> HashSet<TraceRef> {
+            names.iter().map(|n| tref(n)).collect()
+        };
+        let mut sel = TraceSelection::default();
+        // Plain click selects one row and anchors the range.
+        sel.click(key, tref("b"));
+        assert_eq!(sel.traces, set(&["b"]));
+        // Shift-click a distant row selects the whole range.
+        sel.select_range(key, &tref("d"), &ordered, false);
+        assert_eq!(sel.traces, set(&["b", "c", "d"]));
+        // Shift-click backwards from a new anchor.
+        sel.click(key, tref("c"));
+        sel.select_range(key, &tref("a"), &ordered, false);
+        assert_eq!(sel.traces, set(&["a", "b", "c"]));
+        // Ctrl-click toggles without moving the range.
+        sel.toggle(key, tref("d"));
+        assert_eq!(sel.traces, set(&["a", "b", "c", "d"]));
+        // Ctrl+Shift-click adds the range to the selection.
+        sel.select_range(key, &tref("b"), &ordered, true);
+        assert_eq!(sel.traces, set(&["a", "b", "c", "d"]));
     }
 }

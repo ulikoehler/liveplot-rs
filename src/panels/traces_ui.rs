@@ -2,7 +2,7 @@ use super::panel_trait::{Panel, PanelState};
 use crate::data::scope::ScopeType;
 use crate::data::{data::LivePlotData, traces::TraceRef};
 use eframe::egui;
-use egui::{Id, Ui};
+use egui::{Color32, Id, Ui};
 use egui_material_icons::icons::{
     ICON_ADD, ICON_CALL_SPLIT, ICON_CLOSE, ICON_DELETE_SWEEP, ICON_DRAG_INDICATOR,
     ICON_EXPAND_LESS, ICON_EXPAND_MORE, ICON_PALETTE, ICON_STYLE, ICON_TRENDING_UP,
@@ -33,6 +33,15 @@ pub struct TracesPanel {
     /// Scratch look edited while `look_editor_group` is open; copied into
     /// every element each frame so the editor stays authoritative.
     group_look_scratch: Option<crate::data::trace_look::TraceLook>,
+    /// Traces targeted by the multi-select style editor (opened via the
+    /// scope-list style button while several traces are selected).
+    /// Empty = closed.
+    pub look_editor_multi: Vec<TraceRef>,
+    /// Scratch look for `look_editor_multi`, fanned out to all targets.
+    multi_look_scratch: Option<crate::data::trace_look::TraceLook>,
+    /// Previous frame's `look_editor_trace` target — used to detect a
+    /// freshly opened editor so a multi-selection can claim it.
+    look_editor_prev_target: Option<TraceRef>,
     /// Collapsed vector/matrix group bases (default: expanded).
     pub collapsed_groups: std::collections::HashSet<TraceRef>,
     /// Open "split to scopes" dialog state (`None` = closed).
@@ -61,6 +70,9 @@ impl Default for TracesPanel {
             look_editor_xy_pair: None,
             look_editor_group: None,
             group_look_scratch: None,
+            look_editor_multi: Vec::new(),
+            multi_look_scratch: None,
+            look_editor_prev_target: None,
             collapsed_groups: std::collections::HashSet::new(),
             split_dialog: None,
             hover_trace: None,
@@ -171,7 +183,8 @@ impl Panel for TracesPanel {
         // without scrolling.
         let has_editor = self.look_editor_trace.is_some()
             || self.look_editor_xy_pair.is_some()
-            || self.look_editor_group.is_some();
+            || self.look_editor_group.is_some()
+            || !self.look_editor_multi.is_empty();
         if has_editor {
             egui::Panel::bottom("traces_look_editor_panel")
                 .default_size(180.0)
@@ -239,6 +252,71 @@ impl Panel for TracesPanel {
                                 }
                             }
                         });
+                    } else if !self.look_editor_multi.is_empty() {
+                        // Multi-select style editor: the scratch look is
+                        // authoritative — every edit fans out to all
+                        // selected traces (same pattern as the group
+                        // editor).
+                        self.look_editor_multi
+                            .retain(|t| data.traces.contains_key(t));
+                        if self.look_editor_multi.is_empty() {
+                            self.multi_look_scratch = None;
+                        } else {
+                            egui::Frame::group(ui.style()).show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.strong(format!(
+                                        "Style: {} traces",
+                                        self.look_editor_multi.len()
+                                    ));
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui
+                                                .small_button(format!(
+                                                    "{} Close",
+                                                    ICON_CLOSE.codepoint
+                                                ))
+                                                .clicked()
+                                            {
+                                                self.look_editor_multi.clear();
+                                                self.multi_look_scratch = None;
+                                            }
+                                        },
+                                    );
+                                });
+                                ui.separator();
+                                #[cfg(feature = "volcano")]
+                                let volcano = data
+                                    .scope_data
+                                    .iter()
+                                    .any(|s| {
+                                        self.look_editor_multi
+                                            .iter()
+                                            .any(|t| s.trace_order.contains(t))
+                                            && s.volcano_enabled
+                                    });
+                                #[cfg(not(feature = "volcano"))]
+                                let volcano = false;
+                                if let Some(scratch) = self.multi_look_scratch.as_mut() {
+                                    render_trace_look_editor_inner(
+                                        scratch, ui, true, volcano,
+                                    );
+                                    for t in self.look_editor_multi.clone() {
+                                        if let Some(tr) =
+                                            data.traces.get_trace_mut(&t)
+                                        {
+                                            tr.look = scratch.clone();
+                                        }
+                                    }
+                                } else if let Some(first) = self
+                                    .look_editor_multi
+                                    .iter()
+                                    .find_map(|t| data.traces.get_trace(t))
+                                {
+                                    self.multi_look_scratch = Some(first.look.clone());
+                                }
+                            });
+                        }
                     } else if let Some(tn) = self.look_editor_trace.clone() {
                         self.look_editor_xy_pair = None;
                         if let Some(tr) = data.traces.get_trace_mut(&tn) {
@@ -347,7 +425,6 @@ impl Panel for TracesPanel {
                     /// Declared vector/matrix group header.
                     Group {
                         base: TraceRef,
-                        shape: crate::data::vector::VectorShape,
                         /// Declared elements that currently exist.
                         arrived: Vec<TraceRef>,
                         total: usize,
@@ -385,7 +462,6 @@ impl Panel for TracesPanel {
                         name: g.base.clone(),
                         kind: RowKind::Group {
                             base: g.base.clone(),
-                            shape: g.shape,
                             arrived: arrived.clone(),
                             total: g.elements.len(),
                         },
@@ -504,13 +580,12 @@ impl Panel for TracesPanel {
                         // Group header rows render their own cells.
                         if let RowKind::Group {
                             base,
-                            shape,
                             arrived,
                             total,
+                            ..
                         } = &r.kind
                         {
                             let base = base.clone();
-                            let shape = *shape;
                             let arrived = arrived.clone();
                             let total = *total;
                             match col {
@@ -542,8 +617,11 @@ impl Panel for TracesPanel {
                                 1 => {}
                                 2 => {
                                     ui.add_space(4.0);
-                                    let label =
-                                        format!("{} ({}·{})", base, arrived.len(), shape.label());
+                                    let label = if arrived.len() == total {
+                                        format!("{} ({})", base, total)
+                                    } else {
+                                        format!("{} ({}/{})", base, arrived.len(), total)
+                                    };
                                     let resp = ui
                                         .add(
                                             egui::Label::new(label)
@@ -733,16 +811,42 @@ impl Panel for TracesPanel {
                                         egui::Direction::LeftToRight,
                                     ),
                                     |ui| {
-                                        if let Some(tr) = self.traces.get_trace_mut(&r.name) {
-                                            let mut c = tr.look.color;
-                                            let resp = ui
-                                                .color_edit_button_srgba(&mut c)
-                                                .on_hover_text("Change trace color");
-                                            if resp.hovered() {
-                                                *self.hover_out = Some(vec![r.name.clone()]);
-                                            }
-                                            if resp.changed() {
-                                                tr.look.color = c;
+                                        let cur = self
+                                            .traces
+                                            .get_trace(&r.name)
+                                            .map(|tr| tr.look.color)
+                                            .unwrap_or(Color32::WHITE);
+                                        let mut c = cur;
+                                        let resp = ui
+                                            .color_edit_button_srgba(&mut c)
+                                            .on_hover_text("Change trace color");
+                                        if resp.hovered() {
+                                            *self.hover_out = Some(vec![r.name.clone()]);
+                                        }
+                                        if resp.changed() {
+                                            // Editing a selected row
+                                            // recolors the whole selection.
+                                            let targets: Vec<TraceRef> =
+                                                if self.selection.traces.len() > 1
+                                                    && self
+                                                        .selection
+                                                        .traces
+                                                        .contains(&r.name)
+                                                {
+                                                    self.selection
+                                                        .traces
+                                                        .iter()
+                                                        .cloned()
+                                                        .collect()
+                                                } else {
+                                                    vec![r.name.clone()]
+                                                };
+                                            for t in targets {
+                                                if let Some(tr) =
+                                                    self.traces.get_trace_mut(&t)
+                                                {
+                                                    tr.look.color = c;
+                                                }
                                             }
                                         }
                                     },
@@ -870,8 +974,10 @@ impl Panel for TracesPanel {
                 let header_h = 24.0_f32;
                 let row_h = 22.0_f32;
                 let rows_len = rows.len() as f32;
-                let editor_open =
-                    self.look_editor_trace.is_some() || self.look_editor_xy_pair.is_some();
+                let editor_open = self.look_editor_trace.is_some()
+                    || self.look_editor_xy_pair.is_some()
+                    || self.look_editor_group.is_some()
+                    || !self.look_editor_multi.is_empty();
                 let preferred = header_h + row_h * rows_len + 8.0;
                 let avail_h = ui.available_height();
                 // With the editor placed below the table, give the table a larger share when open.
@@ -1218,6 +1324,26 @@ impl TracesPanel {
             if settings_resp.type_changed || settings_resp.scope_changed {
                 ui.ctx().request_repaint();
             }
+        }
+
+        // A style-editor request that lands on a selected row while a
+        // multi-selection is active edits every selected trace. Only fires
+        // on the frame the single-trace editor target changes, so an
+        // already-open editor isn't hijacked by a later selection.
+        let editor_just_opened = self.look_editor_trace.is_some()
+            && self.look_editor_trace != self.look_editor_prev_target;
+        self.look_editor_prev_target = self.look_editor_trace.clone();
+        if editor_just_opened
+            && self.look_editor_multi.is_empty()
+            && self.selection.traces.len() > 1
+            && self
+                .look_editor_trace
+                .as_ref()
+                .is_some_and(|t| self.selection.traces.contains(t))
+        {
+            self.look_editor_multi = self.selection.traces.iter().cloned().collect();
+            self.look_editor_trace = None;
+            self.multi_look_scratch = None;
         }
 
         if !moved.is_empty() {
