@@ -46,11 +46,11 @@ impl LivePlotPanel {
     }
 
     fn build_image_from_screenshot(image: &egui::ColorImage) -> image::RgbaImage {
-        let [w, h] = image.size;
+        let [w, h] = image.resolution();
         let mut out = image::RgbaImage::new(w as u32, h as u32);
         for y in 0..h {
             for x in 0..w {
-                let p = image.pixels[y * w + x];
+                let p = image.pixels()[y * w + x];
                 out.put_pixel(
                     x as u32,
                     y as u32,

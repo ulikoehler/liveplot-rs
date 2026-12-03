@@ -514,7 +514,7 @@ impl RenderWorker {
                 if dbg_s {
                     match &res {
                         Some(img) => {
-                            let px = &img.pixels;
+                            let px = img.pixels();
                             let opaque = px.iter().filter(|p| p.a() > 0).count();
                             let first = px.first().copied().unwrap_or(egui::Color32::TRANSPARENT);
                             let flat = px.iter().all(|p| *p == first);
@@ -523,7 +523,7 @@ impl RenderWorker {
                             // count near-white px in the first 16 rows
                             // to prove it's inside the readback vs
                             // an egui-side overlay.
-                            let wpx = img.size[0];
+                            let wpx = img.resolution()[0];
                             let white =
                                 |p: &egui::Color32| p.r() > 240 && p.g() > 240 && p.b() > 240;
                             let top_white = px
@@ -533,8 +533,8 @@ impl RenderWorker {
                                 .count();
                             eprintln!(
                                 "worker: image {}x{} opaque={}/{} flat={flat} first={first:?} top16white={} failed={} removed={}",
-                                img.size[0],
-                                img.size[1],
+                                img.resolution()[0],
+                                img.resolution()[1],
                                 opaque,
                                 px.len(),
                                 top_white,
@@ -548,12 +548,12 @@ impl RenderWorker {
                             {
                                 let path = format!(
                                     "/tmp/volcano_band_{}x{}.png",
-                                    img.size[0], img.size[1]
+                                    img.resolution()[0], img.resolution()[1]
                                 );
                                 let rgba: Vec<u8> = px.iter().flat_map(|p| p.to_array()).collect();
                                 if let Some(buf) = image::RgbaImage::from_raw(
-                                    img.size[0] as u32,
-                                    img.size[1] as u32,
+                                    img.resolution()[0] as u32,
+                                    img.resolution()[1] as u32,
                                     rgba,
                                 ) {
                                     if buf.save(&path).is_ok() {
@@ -865,13 +865,13 @@ impl VolcanoSurface {
                             // that actually land). Only the axes column
                             // span counts: white text in the margins
                             // (y-axis title, offset text) is legitimate.
-                            let wpx = image.size[0];
+                            let wpx = image.resolution()[0];
                             let (cx0, cx1) = (
                                 self.margins_used.0 as usize,
                                 wpx.saturating_sub(self.margins_used.1 as usize),
                             );
                             self.dbg_top16_white = image
-                                .pixels
+                                .pixels()
                                 .iter()
                                 .take(wpx.saturating_mul(16))
                                 .enumerate()
@@ -884,7 +884,7 @@ impl VolcanoSurface {
                                 && std::env::var("LIVEPLOT_DEBUG_SAVE").is_ok()
                             {
                                 let idx = image
-                                    .pixels
+                                    .pixels()
                                     .iter()
                                     .take(wpx.saturating_mul(16))
                                     .position(|p| p.r() > 240 && p.g() > 240 && p.b() > 240)
@@ -910,10 +910,10 @@ impl VolcanoSurface {
                                 if (self.dbg_dump_n - 1).is_multiple_of(every) {
                                     let path = format!("{dir}/volcano_tex_{}.png", self.dbg_dump_n);
                                     if let Some(img) = image::RgbaImage::from_raw(
-                                        image.size[0] as u32,
-                                        image.size[1] as u32,
+                                        image.resolution()[0] as u32,
+                                        image.resolution()[1] as u32,
                                         image
-                                            .pixels
+                                            .pixels()
                                             .iter()
                                             .flat_map(|p| [p.r(), p.g(), p.b(), p.a()])
                                             .collect(),
