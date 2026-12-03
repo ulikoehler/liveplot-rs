@@ -75,7 +75,7 @@ parquet = { version = "60", optional = true, features = ["arrow"] }
 # Shared-VkDevice interop for the VolcanoPlot backend (volcano feature).
 # wgpu itself comes via eframe's re-export (eframe::wgpu); wgpu-hal must
 # match eframe's wgpu version exactly.
-wgpu-hal = { version = "=30.0.1", optional = true, features = ["vulkan"] }
+wgpu-hal = { version = "30.0.2", optional = true, features = ["vulkan"] }
 ash = { version = "0.38", optional = true }
 display-info = { version = "0.5", optional = true }
 egui_material_icons = { path = "vendor/egui_material_icons" }
