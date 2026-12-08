@@ -182,6 +182,8 @@ Create derived traces from existing ones (oscilloscope-style Math). Click the `M
 
 Math traces auto-update as input traces change and behave like normal traces (legend, export, selection, FFT, etc.).
 
+**View-axis traces (XY scopes):** each XY scope in the Traces sidebar has `x-trace` / `y-trace` checkboxes. Enabling one materializes a real trace named `x-<scope>` / `y-<scope>` containing 512 identity samples `[v, v]` spanning the scope's *current* axis bounds — it tracks pan/zoom live. Because it is an ordinary trace it can be dragged into scopes directly or used as a math/formula input, e.g. `sin({x-my plot})` redraws `sin` over whatever x-range is currently visible. Unchecking removes the trace; the setting persists with the layout.
+
 Programmatic API is also available if you build your own UI around the library. For example:
 
 ```rust

@@ -350,6 +350,19 @@ impl ScopeSettingsUiPanel {
                 }
             }
 
+            if scope.scope_type == ScopeType::XYScope {
+                ui.checkbox(&mut scope.view_x_trace, "x-trace")
+                    .on_hover_text(format!(
+                        "Add an \"x-{}\" trace of the current x-axis view to the trace list",
+                        scope.name
+                    ));
+                ui.checkbox(&mut scope.view_y_trace, "y-trace")
+                    .on_hover_text(format!(
+                        "Add a \"y-{}\" trace of the current y-axis view to the trace list",
+                        scope.name
+                    ));
+            }
+
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .add_enabled(can_remove_scope, egui::Button::new(ICON_DELETE.codepoint))

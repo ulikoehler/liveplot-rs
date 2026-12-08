@@ -1,6 +1,6 @@
 //! CAT-SCP / CAT-XY — multi-scope management and XY plotting.
 
-use liveplot::data::scope::ScopeType;
+use liveplot::data::scope::{ScopeData, ScopeType};
 use liveplot::TraceRef;
 
 use crate::harness::*;
@@ -48,6 +48,74 @@ fn xy_scope_pairs_two_traces() {
     // No panic, scope rendered — legend includes the "ys vs xs" pair entry.
     let legend = bed.harness.state().liveplot_panel.scope_panels()[0].legend_overlay_rect();
     assert!(legend.is_some(), "XY scope should show a legend entry");
+}
+
+#[test]
+fn xy_view_traces_track_axis_bounds() {
+    let mut bed = make_test_bed();
+    {
+        let s = scope_mut(&mut bed, 0);
+        s.scope_type = ScopeType::XYScope;
+        s.name = "View".to_string();
+        s.x_axis.bounds = (10.0, 20.0);
+        s.y_axis.bounds = (-1.0, 1.0);
+        s.x_axis.auto_fit = false;
+        s.y_axis.auto_fit = false;
+        s.view_x_trace = true;
+        s.view_y_trace = true;
+    }
+    steps(&mut bed, 3);
+
+    let traces = &bed.harness.state().traces_data;
+    let x = traces
+        .get_points(&TraceRef("x-View".into()), false)
+        .expect("x view trace should exist");
+    assert_eq!(x.len(), 512);
+    assert_eq!(x[0], [10.0, 10.0]);
+    assert_eq!(*x.back().unwrap(), [20.0, 20.0]);
+    let y = traces
+        .get_points(&TraceRef("y-View".into()), false)
+        .expect("y view trace should exist");
+    assert_eq!(y[0], [-1.0, -1.0]);
+    assert_eq!(*y.back().unwrap(), [1.0, 1.0]);
+
+    // Panning/zooming (bounds change) regenerates the samples next frame.
+    scope_mut(&mut bed, 0).x_axis.bounds = (0.0, 1.0);
+    steps(&mut bed, 2);
+    let x = bed
+        .harness
+        .state()
+        .traces_data
+        .get_points(&TraceRef("x-View".into()), false)
+        .unwrap();
+    assert_eq!(x[0], [0.0, 0.0]);
+    assert_eq!(*x.back().unwrap(), [1.0, 1.0]);
+
+    // Switching one flag off removes only that trace.
+    scope_mut(&mut bed, 0).view_x_trace = false;
+    steps(&mut bed, 2);
+    let traces = &bed.harness.state().traces_data;
+    assert!(!traces.contains_key(&TraceRef("x-View".into())));
+    assert!(traces.contains_key(&TraceRef("y-View".into())));
+}
+
+#[test]
+fn view_trace_flags_roundtrip_serde() {
+    use liveplot::persistence::ScopeStateSerde;
+
+    let mut bed = make_test_bed();
+    {
+        let s = scope_mut(&mut bed, 0);
+        s.scope_type = ScopeType::XYScope;
+        s.view_x_trace = true;
+        s.view_y_trace = true;
+    }
+    let state = ScopeStateSerde::from(scope(&bed, 0));
+    assert!(state.view_x_trace && state.view_y_trace);
+
+    let mut restored = ScopeData::default();
+    state.apply_to(&mut restored);
+    assert!(restored.view_x_trace && restored.view_y_trace);
 }
 
 #[test]
