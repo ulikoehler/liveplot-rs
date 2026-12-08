@@ -27,7 +27,7 @@ pub fn make_test_bed_with(size: egui::Vec2) -> TestBed {
         // Font setup must happen before the first pass — the builder runs
         // one frame immediately.
         .with_context_setup(|ctx| {
-            egui_material_icons::initialize(ctx);
+            liveplot::icons::initialize(ctx);
         })
         // Several scope toolbar widgets (sliders, drag values) have no
         // accessible name today — that's tracked as a follow-up (CAT-A11Y),
@@ -61,7 +61,7 @@ pub fn make_app_bed() -> AppBed {
     let mut harness = egui_kittest::Harness::builder()
         .with_size(egui::vec2(W, H))
         .with_context_setup(|ctx| {
-            egui_material_icons::initialize(ctx);
+            liveplot::icons::initialize(ctx);
         })
         .with_accessibility_check(false)
         .with_step_dt(1.0 / 60.0)

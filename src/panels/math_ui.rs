@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use crate::data::trace_look::TraceLook;
 use crate::panels::panel_trait::{Panel, PanelState};
 use crate::panels::trace_look_ui::render_trace_look_editor;
-use egui_material_icons::icons::{ICON_ADD, ICON_DELETE_SWEEP, ICON_RECYCLING};
+use crate::icons::{ICON_ADD, ICON_DELETE_SWEEP, ICON_RECYCLING};
 
 #[derive(Debug, Clone)]
 pub struct MathPanel {
@@ -363,7 +363,7 @@ impl Panel for MathPanel {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     // Remove button with hover highlight
                     let remove_resp = ui
-                        .button(egui_material_icons::icons::ICON_DELETE)
+                        .button(crate::icons::ICON_DELETE)
                         .on_hover_text("Remove");
                     if remove_resp.hovered() {
                         hover_trace_intern = Some(vec![def.name.clone()]);
@@ -422,7 +422,7 @@ impl Panel for MathPanel {
                     });
                     if is_stateful || resettable_t || formula_hist {
                         let reset_resp = ui
-                            .button(egui_material_icons::icons::ICON_REFRESH)
+                            .button(crate::icons::ICON_REFRESH)
                             .on_hover_text(if resettable_t {
                                 "Reset t to 0 at the newest sample and clear running min/max history"
                             } else if formula_hist {

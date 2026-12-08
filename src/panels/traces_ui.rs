@@ -3,7 +3,7 @@ use crate::data::scope::ScopeType;
 use crate::data::{data::LivePlotData, traces::TraceRef};
 use eframe::egui;
 use egui::{Color32, Id, Ui};
-use egui_material_icons::icons::{
+use crate::icons::{
     ICON_ADD, ICON_CALL_SPLIT, ICON_CLOSE, ICON_DELETE_SWEEP, ICON_DRAG_INDICATOR,
     ICON_EXPAND_LESS, ICON_EXPAND_MORE, ICON_PALETTE, ICON_STYLE, ICON_TRENDING_UP,
     ICON_VISIBILITY, ICON_VISIBILITY_OFF,

@@ -23,7 +23,7 @@ fn wgpu_bed() -> Option<TestBed> {
             .with_size(egui::vec2(W, H))
             .wgpu()
             .with_context_setup(|ctx| {
-                egui_material_icons::initialize(ctx);
+                liveplot::icons::initialize(ctx);
             })
             .with_accessibility_check(false)
             .with_step_dt(1.0 / 60.0)

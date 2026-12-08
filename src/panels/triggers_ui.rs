@@ -6,7 +6,7 @@ use crate::data::traces::TracesCollection;
 use crate::data::triggers::{Trigger, TriggerSlope};
 use crate::panels::trace_look_ui::render_trace_look_editor;
 use egui::Ui;
-use egui_material_icons::icons::{ICON_ADD, ICON_MY_LOCATION, ICON_NOTIFICATIONS};
+use crate::icons::{ICON_ADD, ICON_MY_LOCATION, ICON_NOTIFICATIONS};
 use egui_plot::{HLine, Points, VLine};
 use std::collections::HashMap;
 
@@ -93,7 +93,7 @@ impl Panel for TriggersPanel {
                 if ui
                     .button(format!(
                         "{} Start all",
-                        egui_material_icons::icons::ICON_PLAY_ARROW.codepoint
+                        crate::icons::ICON_PLAY_ARROW.codepoint
                     ))
                     .clicked()
                 {
@@ -105,7 +105,7 @@ impl Panel for TriggersPanel {
                 if ui
                     .button(format!(
                         "{} Stop all",
-                        egui_material_icons::icons::ICON_STOP.codepoint
+                        crate::icons::ICON_STOP.codepoint
                     ))
                     .clicked()
                 {
@@ -117,7 +117,7 @@ impl Panel for TriggersPanel {
                 if ui
                     .button(format!(
                         "{} Reset all",
-                        egui_material_icons::icons::ICON_REFRESH.codepoint
+                        crate::icons::ICON_REFRESH.codepoint
                     ))
                     .clicked()
                 {
@@ -321,7 +321,7 @@ impl Panel for TriggersPanel {
             if ui
                 .button(format!(
                     "{} Reset all",
-                    egui_material_icons::icons::ICON_REFRESH.codepoint
+                    crate::icons::ICON_REFRESH.codepoint
                 ))
                 .on_hover_text("Reset all triggers")
                 .clicked()
@@ -335,7 +335,7 @@ impl Panel for TriggersPanel {
             if ui
                 .button(format!(
                     "{} Start all",
-                    egui_material_icons::icons::ICON_PLAY_ARROW.codepoint
+                    crate::icons::ICON_PLAY_ARROW.codepoint
                 ))
                 .on_hover_text("Enable and start all triggers")
                 .clicked()
@@ -413,7 +413,7 @@ impl Panel for TriggersPanel {
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .button(egui_material_icons::icons::ICON_DELETE)
+                        .button(crate::icons::ICON_DELETE)
                         .on_hover_text("Remove")
                         .clicked()
                     {
@@ -455,7 +455,7 @@ impl Panel for TriggersPanel {
                     if ui
                         .add_enabled(
                             last_exists,
-                            egui::Button::new(egui_material_icons::icons::ICON_REFRESH),
+                            egui::Button::new(crate::icons::ICON_REFRESH),
                         )
                         .clicked()
                     {
@@ -465,7 +465,7 @@ impl Panel for TriggersPanel {
                         if ui
                             .add_enabled(
                                 enabled_flag,
-                                egui::Button::new(egui_material_icons::icons::ICON_STOP),
+                                egui::Button::new(crate::icons::ICON_STOP),
                             )
                             .clicked()
                         {
@@ -475,7 +475,7 @@ impl Panel for TriggersPanel {
                         if ui
                             .add_enabled(
                                 enabled_flag,
-                                egui::Button::new(egui_material_icons::icons::ICON_PLAY_ARROW),
+                                egui::Button::new(crate::icons::ICON_PLAY_ARROW),
                             )
                             .clicked()
                         {

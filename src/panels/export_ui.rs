@@ -5,8 +5,8 @@ use crate::data::export; // main crate's export module
 use crate::data::traces::TraceRef;
 use egui::Ui;
 #[cfg(feature = "parquet")]
-use egui_material_icons::icons::ICON_TABLE;
-use egui_material_icons::icons::{ICON_CSV, ICON_FOLDER_OPEN, ICON_IMAGE, ICON_UPLOAD};
+use crate::icons::ICON_TABLE;
+use crate::icons::{ICON_CSV, ICON_FOLDER_OPEN, ICON_IMAGE, ICON_UPLOAD};
 use std::collections::HashMap;
 
 pub struct ExportPanel {

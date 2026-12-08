@@ -8,7 +8,7 @@ use crate::panels::trace_look_ui::render_trace_look_editor;
 use chrono::Local;
 use egui;
 use egui::{Color32, Ui};
-use egui_material_icons::icons::{
+use crate::icons::{
     ICON_ADD, ICON_CLOSE, ICON_DELETE_SWEEP, ICON_DESCRIPTION, ICON_WARNING,
 };
 use egui_plot::{HLine, LineStyle, MarkerShape, Points, VLine};
@@ -407,7 +407,7 @@ impl Panel for ThresholdsPanel {
                 let removing_name = def.name.clone();
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let remove_resp = ui
-                        .button(egui_material_icons::icons::ICON_DELETE)
+                        .button(crate::icons::ICON_DELETE)
                         .on_hover_text("Remove");
                     if remove_resp.hovered() {
                         self.hover_threshold = Some(removing_name.clone());

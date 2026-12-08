@@ -6,7 +6,7 @@ use crate::data::traces::TracesCollection;
 use eframe::egui;
 use egui::{Color32, Id, Ui};
 use egui_dnd::dnd;
-use egui_material_icons::icons::{
+use crate::icons::{
     ICON_DELETE, ICON_DRAG_INDICATOR, ICON_EDIT, ICON_EXPAND_LESS, ICON_EXPAND_MORE, ICON_PALETTE,
 };
 use std::collections::{HashMap, HashSet};
@@ -862,7 +862,7 @@ impl ScopeSettingsUiPanel {
                                                 |ui| {
                                                     if ui
                                                         .small_button(
-                                                            egui_material_icons::icons::ICON_DELETE,
+                                                            crate::icons::ICON_DELETE,
                                                         )
                                                         .on_hover_text("Remove")
                                                         .clicked()

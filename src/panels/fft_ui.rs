@@ -6,7 +6,7 @@ use crate::data::traces::TraceRef;
 use crate::data::traces::TracesCollection;
 use crate::panels::scope_ui::{ScopePanel, ZoomMode};
 use egui::Ui;
-use egui_material_icons::icons::{ICON_BAR_CHART, ICON_WARNING};
+use crate::icons::{ICON_BAR_CHART, ICON_WARNING};
 use egui_plot::PlotMemory;
 use std::collections::HashSet;
 

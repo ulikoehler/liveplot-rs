@@ -10,6 +10,7 @@ pub mod persistence;
 pub mod config;
 pub mod controllers;
 pub mod events;
+pub mod icons;
 pub mod sink;
 pub mod undo;
 #[cfg(feature = "volcano")]

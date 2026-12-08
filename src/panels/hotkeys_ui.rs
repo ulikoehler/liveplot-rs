@@ -9,7 +9,7 @@ use crate::data::hotkeys::{Hotkey, HotkeyName, Hotkeys, Modifier};
 
 use super::panel_trait::{Panel, PanelState};
 use crate::data::data::LivePlotData;
-use egui_material_icons::icons::{ICON_CIRCLE, ICON_KEYBOARD, ICON_RECYCLING, ICON_SAVE};
+use crate::icons::{ICON_CIRCLE, ICON_KEYBOARD, ICON_RECYCLING, ICON_SAVE};
 
 pub struct HotkeysPanel {
     state: PanelState,

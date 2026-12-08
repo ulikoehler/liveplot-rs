@@ -14,7 +14,7 @@
 
 use eframe::egui;
 use eframe::egui::scroll_area::{ScrollBarVisibility, ScrollSource};
-use egui_material_icons::icons::{
+use crate::icons::{
     ICON_DELETE_SWEEP, ICON_IMAGE, ICON_PAUSE, ICON_PLAY_ARROW, ICON_REDO, ICON_UNDO,
     ICON_VISIBILITY,
 };

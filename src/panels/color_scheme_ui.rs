@@ -2,7 +2,7 @@
 
 use eframe::egui;
 use eframe::egui::Color32;
-use egui_material_icons::icons::{
+use crate::icons::{
     ICON_ADD, ICON_ARROW_DOWNWARD, ICON_ARROW_UPWARD, ICON_CHECK, ICON_DELETE, ICON_PALETTE,
     ICON_REMOVE, ICON_SAVE, ICON_STAR, ICON_WARNING,
 };

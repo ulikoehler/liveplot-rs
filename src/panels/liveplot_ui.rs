@@ -4,7 +4,7 @@ use crate::data::data::{ScreenshotRequest, ScreenshotTarget};
 use crate::data::scope::ScopeData;
 use crate::data::traces::TracesCollection;
 use egui::{Stroke, Ui, Visuals, WidgetText};
-use egui_material_icons::icons::{
+use crate::icons::{
     ICON_ADD, ICON_DELETE_SWEEP, ICON_REMOVE, ICON_VIEW_SIDEBAR, ICON_VISIBILITY,
 };
 use egui_tiles::{

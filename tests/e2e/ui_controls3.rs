@@ -47,7 +47,7 @@ fn ui_math_builder_saves() {
         .visible = true;
     steps(&mut bed, 3);
     let opened = click_label(&mut bed, "New")
-        || click_label(&mut bed, egui_material_icons::icons::ICON_ADD.codepoint);
+        || click_label(&mut bed, liveplot::icons::ICON_ADD.codepoint);
     assert!(opened, "math New button must exist");
     steps(&mut bed, 3);
     let _ = click_label(&mut bed, "Save");

@@ -60,7 +60,7 @@ fn ui_traces_eye_icon_toggles_visibility() {
     }
     steps(&mut bed, 3);
     // The eye icon's accesskit label is its material-icon codepoint.
-    let eye = egui_material_icons::icons::ICON_VISIBILITY.codepoint;
+    let eye = liveplot::icons::ICON_VISIBILITY.codepoint;
     let clicked = {
         if let Some(n) = bed.harness.query_all_by_label_contains(eye).next() {
             n.click();

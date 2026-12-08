@@ -12,7 +12,7 @@ use crate::data::trace_look::TraceLook;
 use crate::data::traces::TraceRef;
 use crate::data::traces::TracesCollection;
 use crate::events::EventController;
-use egui_material_icons::icons::{
+use crate::icons::{
     ICON_IMAGE, ICON_PAUSE, ICON_PLAY_ARROW, ICON_SEARCH, ICON_SWAP_HORIZ, ICON_SWAP_VERT,
 };
 

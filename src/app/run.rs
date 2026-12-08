@@ -102,7 +102,7 @@ pub fn run_liveplot(
                 crate::volcano::attach_render_state(rs);
             }
             // Install Material Symbols icon font before creating the app.
-            egui_material_icons::initialize(&cc.egui_ctx);
+            crate::icons::initialize(&cc.egui_ctx);
             Ok(Box::new(app))
         }),
     )

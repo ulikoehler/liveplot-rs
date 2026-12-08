@@ -4,7 +4,7 @@ use crate::data::marker::Marker;
 use crate::data::measurement::Measurement;
 use crate::data::scope::{AxisSettings, ScopeData};
 use egui::{Align2, Color32};
-use egui_material_icons::icons::{
+use crate::icons::{
     ICON_ADD, ICON_BORDER_VERTICAL, ICON_CIRCLE, ICON_CLOSE, ICON_DELETE_SWEEP, ICON_DIAMOND,
     ICON_EMERGENCY, ICON_FIBER_MANUAL_RECORD, ICON_MY_LOCATION, ICON_REMOVE, ICON_SQUARE,
     ICON_STRAIGHTEN, ICON_VISIBILITY, ICON_VISIBILITY_OFF,
@@ -995,14 +995,14 @@ impl Panel for MeasurementPanel {
                 }
 
                 let clear_btn = ui
-                    .button(egui_material_icons::icons::ICON_DELETE_SWEEP)
+                    .button(crate::icons::ICON_DELETE_SWEEP)
                     .on_hover_text("Clear");
                 if clear_btn.clicked() {
                     m.clear();
                 }
 
                 let rm_btn = ui
-                    .button(egui_material_icons::icons::ICON_DELETE)
+                    .button(crate::icons::ICON_DELETE)
                     .on_hover_text("Remove");
                 if rm_btn.clicked() {
                     remove_this = true;
@@ -1285,7 +1285,7 @@ impl Panel for MeasurementPanel {
                 }
 
                 let clear_btn = ui
-                    .button(egui_material_icons::icons::ICON_DELETE_SWEEP)
+                    .button(crate::icons::ICON_DELETE_SWEEP)
                     .on_hover_text("Clear point");
                 if clear_btn.clicked() {
                     m.clear();
@@ -1293,7 +1293,7 @@ impl Panel for MeasurementPanel {
                 }
 
                 let rm_btn = ui
-                    .button(egui_material_icons::icons::ICON_DELETE)
+                    .button(crate::icons::ICON_DELETE)
                     .on_hover_text("Remove");
                 if rm_btn.clicked() {
                     remove_this = true;

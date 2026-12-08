@@ -189,7 +189,7 @@ fn main() -> eframe::Result<()> {
         Box::new(|cc| {
             // Install the Material Symbols icon font — `run_liveplot`
             // does this internally, embedded apps must do it themselves.
-            egui_material_icons::initialize(&cc.egui_ctx);
+            liveplot::icons::initialize(&cc.egui_ctx);
             Ok(Box::new(app))
         }),
     )
