@@ -524,6 +524,12 @@ pub struct ScopeStateSerde {
     /// Scroll-wheel zoom mode for this scope.
     #[serde(default)]
     pub zoom_mode: crate::panels::scope_ui::ZoomMode,
+    /// XY scopes only: emit a `x-<scope>` view-bounds trace each frame.
+    #[serde(default)]
+    pub view_x_trace: bool,
+    /// XY scopes only: emit a `y-<scope>` view-bounds trace each frame.
+    #[serde(default)]
+    pub view_y_trace: bool,
 }
 
 impl From<&ScopeData> for ScopeStateSerde {
@@ -551,6 +557,8 @@ impl From<&ScopeData> for ScopeStateSerde {
             pause_on_click: s.pause_on_click,
             controls_in_toolbar: false,
             zoom_mode: crate::panels::scope_ui::ZoomMode::default(),
+            view_x_trace: s.view_x_trace,
+            view_y_trace: s.view_y_trace,
         }
     }
 }
@@ -592,6 +600,8 @@ impl ScopeStateSerde {
                 .collect();
         }
         scope.pause_on_click = self.pause_on_click;
+        scope.view_x_trace = self.view_x_trace;
+        scope.view_y_trace = self.view_y_trace;
     }
 
     /// Apply stored settings to a full scope panel, including UI-only state.
@@ -901,6 +911,8 @@ impl Default for AppStateSerde {
                 name: Some("Scope".to_string()),
                 trace_order: Vec::new(),
                 xy_pairs: Vec::new(),
+                view_x_trace: false,
+                view_y_trace: false,
             }],
             scope_layout: None,
             panels: Vec::new(),

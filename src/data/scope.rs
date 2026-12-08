@@ -323,6 +323,12 @@ pub struct ScopeData {
     /// instead of the primary (first) scope.  Managed by
     /// `LiveplotPanel::set_default_scope`; at most one scope should have it set.
     pub is_default_target: bool,
+    /// XY scopes only: emit a `x-<scope>` trace holding the current x-axis
+    /// view bounds as identity samples each frame.
+    pub view_x_trace: bool,
+    /// XY scopes only: emit a `y-<scope>` trace holding the current y-axis
+    /// view bounds as identity samples each frame.
+    pub view_y_trace: bool,
     /// Set to `true` when a trace/datafield is dropped on this scope's plot
     /// area so the parent can promote it to the default target for future
     /// traces (`LiveplotPanel::sync_default_scope_target`).
@@ -378,6 +384,8 @@ impl Default for ScopeData {
             #[cfg(feature = "volcano")]
             volcano_dropped_frames: 0,
             is_default_target: false,
+            view_x_trace: false,
+            view_y_trace: false,
             wants_default_target: false,
             cached_y_fit_key: None,
             cached_x_fit_key: None,

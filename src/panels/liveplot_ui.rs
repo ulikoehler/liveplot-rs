@@ -1,8 +1,9 @@
 use super::scope_ui::ScopePanel;
 use crate::app::ScreenshotCropTarget;
 use crate::data::data::{ScreenshotRequest, ScreenshotTarget};
-use crate::data::scope::ScopeData;
-use crate::data::traces::TracesCollection;
+use crate::data::scope::{ScopeData, ScopeType};
+use crate::data::traces::{TraceRef, TracesCollection};
+use std::collections::HashSet;
 use egui::{Stroke, Ui, Visuals, WidgetText};
 use crate::icons::{
     ICON_ADD, ICON_DELETE_SWEEP, ICON_REMOVE, ICON_VIEW_SIDEBAR, ICON_VISIBILITY,
@@ -19,6 +20,11 @@ pub struct LiveplotPanel {
     event_ctrl_cache: Option<crate::events::EventController>,
     /// Set to true when a structural change occurs (add/remove scope).
     pub(crate) structure_changed: bool,
+    /// Names of the `x-<scope>` / `y-<scope>` view-axis traces this panel
+    /// currently maintains. Only these are ever removed by
+    /// [`sync_view_traces`](Self::sync_view_traces) — user traces that
+    /// happen to share the naming scheme are left alone.
+    view_trace_names: HashSet<TraceRef>,
 }
 
 impl Default for LiveplotPanel {
@@ -55,6 +61,7 @@ impl LiveplotPanel {
             next_scope_idx: 1,
             event_ctrl_cache: None,
             structure_changed: false,
+            view_trace_names: HashSet::new(),
         }
     }
     /// Get immutable references to all scope data, sorted by id.
@@ -151,6 +158,86 @@ impl LiveplotPanel {
                 pane.update_data(traces);
             }
         }
+    }
+
+    /// Number of samples spanning a view-axis trace.
+    const VIEW_TRACE_SAMPLES: usize = 512;
+
+    /// Regenerate the `x-<scope>` / `y-<scope>` view-axis traces for every XY
+    /// scope that has them enabled, and drop the ones no longer wanted.
+    ///
+    /// Each trace holds identity samples `[v, v]` over the scope's current
+    /// axis bounds, so it works both as an XY-pair member (its y-values *are*
+    /// the axis coordinates, and its timestamps match math outputs that were
+    /// computed on the same grid) and as a math/formula input (`{x-scope}`
+    /// evaluates to the view coordinate).
+    ///
+    /// Called once per frame from `update_data`; bounds are read from the
+    /// previous frame's render, so pan/zoom is tracked with one frame of lag.
+    pub fn sync_view_traces(&mut self, traces: &mut TracesCollection) {
+        let mut wanted: Vec<(TraceRef, Vec<[f64; 2]>)> = Vec::new();
+        for pane in self.scope_panels_mut() {
+            let s = pane.get_data();
+            if s.scope_type != ScopeType::XYScope {
+                continue;
+            }
+            for (enabled, prefix, bounds) in [
+                (s.view_x_trace, "x", s.x_axis.bounds),
+                (s.view_y_trace, "y", s.y_axis.bounds),
+            ] {
+                if !enabled {
+                    continue;
+                }
+                wanted.push((
+                    TraceRef(format!("{prefix}-{}", s.name)),
+                    Self::view_axis_points(bounds),
+                ));
+            }
+        }
+        wanted.sort_by(|a, b| a.0 .0.cmp(&b.0 .0));
+        wanted.dedup_by(|a, b| a.0 == b.0);
+
+        let wanted_names: HashSet<TraceRef> =
+            wanted.iter().map(|(n, _)| n.clone()).collect();
+
+        // Drop view traces that are no longer wanted (flag switched off,
+        // scope deleted, renamed, or switched back to time mode).
+        let stale: Vec<TraceRef> = self
+            .view_trace_names
+            .difference(&wanted_names)
+            .cloned()
+            .collect();
+        for name in stale {
+            self.view_trace_names.remove(&name);
+            traces.remove_trace(&name);
+        }
+
+        for (name, points) in wanted {
+            let is_new = traces.get_trace(&name).is_none();
+            let tr = traces.get_trace_or_new(&name);
+            if is_new {
+                tr.info = "axis view".to_string();
+            }
+            tr.set_live_points(&points);
+            self.view_trace_names.insert(name);
+        }
+    }
+
+    /// Identity samples `[v, v]` over `bounds` — `N` evenly spaced points
+    /// from `lo` to `hi` inclusive.
+    fn view_axis_points(bounds: (f64, f64)) -> Vec<[f64; 2]> {
+        let (lo, hi) = bounds;
+        let n = Self::VIEW_TRACE_SAMPLES;
+        (0..n)
+            .map(|i| {
+                let v = if n <= 1 || hi <= lo {
+                    lo
+                } else {
+                    lo + (hi - lo) * i as f64 / (n - 1) as f64
+                };
+                [v, v]
+            })
+            .collect()
     }
 
     pub fn render_menu(&mut self, ui: &mut Ui, traces: &mut TracesCollection, collapsed: bool) {

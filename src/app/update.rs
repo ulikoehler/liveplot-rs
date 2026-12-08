@@ -599,6 +599,10 @@ impl LivePlotPanel {
             Vec::new()
         };
 
+        // Regenerate XY view-axis traces (`x-<scope>` / `y-<scope>`) from the
+        // scopes' current bounds before panels consume the trace set.
+        self.liveplot_panel
+            .sync_view_traces(&mut self.traces_data);
         self.liveplot_panel.update_data(&self.traces_data);
         let default_scope_id = self.liveplot_panel.default_scope_id();
         let data = &mut LivePlotData {
