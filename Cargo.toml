@@ -6,6 +6,69 @@ autobins = false
 license = "Apache-2.0"
 repository = "https://github.com/ulikoehler/liveplot-rs"
 description = "Realtime interactive plotting library using egui/eframe, with optional gRPC and Parquet export support."
+exclude = [
+    "*.png",
+    "*.csv",
+    "*.log",
+    "*.ipynb",
+    "docs/**",
+
+    "vendor/vulkan-sdk/**",
+    "vendor/Vulkan-Headers/**",
+
+    "vendor/VolcanoPlot/build/**",
+    "vendor/VolcanoPlot/web/**",
+    "vendor/VolcanoPlot/node_modules/**",
+    "vendor/VolcanoPlot/docs/**",
+    "vendor/VolcanoPlot/examples/**",
+    "vendor/VolcanoPlot/tests/**",
+    "vendor/VolcanoPlot/test-results/**",
+    "vendor/VolcanoPlot/python/**",
+    "vendor/VolcanoPlot/scripts/**",
+
+    "vendor/VolcanoPlot/dependencies/VulkanMemoryAllocator/bin/**",
+    "vendor/VolcanoPlot/dependencies/VulkanMemoryAllocator/docs/**",
+    "vendor/VolcanoPlot/dependencies/VulkanMemoryAllocator/media/**",
+    "vendor/VolcanoPlot/dependencies/VulkanMemoryAllocator/src/**",
+    "vendor/VolcanoPlot/dependencies/VulkanMemoryAllocator/tools/**",
+
+    "vendor/VolcanoPlot/dependencies/glyb/data/**",
+    "vendor/VolcanoPlot/dependencies/glyb/docs/**",
+    "vendor/VolcanoPlot/dependencies/glyb/examples/**",
+    "vendor/VolcanoPlot/dependencies/glyb/fonts/**",
+    "vendor/VolcanoPlot/dependencies/glyb/images/**",
+    "vendor/VolcanoPlot/dependencies/glyb/scripts/**",
+    "vendor/VolcanoPlot/dependencies/glyb/shaders/**",
+    "vendor/VolcanoPlot/dependencies/glyb/tests/**",
+
+    "vendor/VolcanoPlot/dependencies/glyb/third_party/brotli/**",
+    "vendor/VolcanoPlot/dependencies/glyb/third_party/bzip2/**",
+    "vendor/VolcanoPlot/dependencies/glyb/third_party/glad/**",
+    "vendor/VolcanoPlot/dependencies/glyb/third_party/glfw/**",
+    "vendor/VolcanoPlot/dependencies/glyb/third_party/imgui/**",
+
+    "vendor/VolcanoPlot/dependencies/glyb/third_party/freetype2/devel/**",
+    "vendor/VolcanoPlot/dependencies/glyb/third_party/freetype2/docs/**",
+    "vendor/VolcanoPlot/dependencies/glyb/third_party/freetype2/objs/**",
+    "vendor/VolcanoPlot/dependencies/glyb/third_party/glm/doc/**",
+    "vendor/VolcanoPlot/dependencies/glyb/third_party/glm/test/**",
+    "vendor/VolcanoPlot/dependencies/glyb/third_party/harfbuzz/.ci/**",
+    "vendor/VolcanoPlot/dependencies/glyb/third_party/harfbuzz/.circleci/**",
+    "vendor/VolcanoPlot/dependencies/glyb/third_party/harfbuzz/docs/**",
+    "vendor/VolcanoPlot/dependencies/glyb/third_party/harfbuzz/m4/**",
+    "vendor/VolcanoPlot/dependencies/glyb/third_party/harfbuzz/perf/**",
+    "vendor/VolcanoPlot/dependencies/glyb/third_party/harfbuzz/test/**",
+    "vendor/VolcanoPlot/dependencies/glyb/third_party/libpng/contrib/**",
+    "vendor/VolcanoPlot/dependencies/glyb/third_party/libpng/projects/**",
+    "vendor/VolcanoPlot/dependencies/glyb/third_party/libpng/tests/**",
+    "vendor/VolcanoPlot/dependencies/glyb/third_party/msdfgen/bin/**",
+    "vendor/VolcanoPlot/dependencies/glyb/third_party/msdfgen/ext/**",
+    "vendor/VolcanoPlot/dependencies/glyb/third_party/msdfgen/freetype/**",
+    "vendor/VolcanoPlot/dependencies/glyb/third_party/msdfgen/include/**",
+    "vendor/VolcanoPlot/dependencies/glyb/third_party/msdfgen/lib/**",
+    "vendor/VolcanoPlot/dependencies/glyb/third_party/zlib/contrib/**",
+    "vendor/VolcanoPlot/dependencies/glyb/third_party/zlib/test/**",
+]
 
 [lib]
 name = "liveplot"

@@ -51,6 +51,10 @@ Pause the live view to freeze all traces. While paused, computations and exports
 
 An optional bottom panel shows magnitude spectra for all traces with per-trace overlays. Choose FFT size (power of two), select a window (Rect, Hann, Hamming, Blackman), toggle dB/linear magnitude, and auto-fit the axes. Build with `--features fft` to enable.
 
+#### Vulkan rendering (optional `volcano` feature)
+
+The experimental VolcanoPlot backend renders plots through Vulkan. It requires CMake, a C++23 compiler, Vulkan headers/loader, and shaderc development files. On Debian/Ubuntu install `libvulkan-dev`, `libshaderc-dev`, `glslang-dev`, and `spirv-tools`, then build with `--features volcano`.
+
 #### Data export (CSV, optional Parquet)
 
 Export aligned raw time-domain data for all traces as CSV. With the optional `parquet` feature enabled, Parquet export (via Apache Arrow) is also available.

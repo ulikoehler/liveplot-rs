@@ -80,10 +80,14 @@ git submodule update --init --recursive   # VolcanoPlot + nested glyb deps
 LIVEPLOT_VOLCANO=1 cargo run --features volcano
 ```
 
-- **Linux**: cmake + g++ (C++23) + Vulkan runtime (`libvulkan.so.1`).
-  Headers/shaderc come from `vendor/vulkan-sdk` + `vendor/Vulkan-Headers`.
-  The `glyb` patch (vendored zlib/libpng/freetype/harfbuzz) is applied
-  by `build.rs` — no system font/image dev packages needed.
+- **Linux**: cmake + g++ (C++23), Vulkan headers/loader, and shaderc
+  development files. On Debian/Ubuntu install `libvulkan-dev`,
+  `libshaderc-dev`, `glslang-dev`, and `spirv-tools`. `build.rs` also
+  accepts `SHADERC_INCLUDE_DIR`/`SHADERC_LIBRARY` or a Vulkan SDK via
+  `VULKAN_SDK`; in a full git checkout the vendored SDK remains a local
+  fallback, but it is not included in the crates.io package. The `glyb`
+  patch (vendored zlib/libpng/freetype/harfbuzz) means no system
+  font/image dev packages are needed.
 - **Windows**: LunarG Vulkan SDK with `VULKAN_SDK` set; MSVC multi-config
   is handled. `vendor/vulkan-sdk` contents are Linux-only.
 - The submodule stays at stock upstream: the FFI shim lives in
