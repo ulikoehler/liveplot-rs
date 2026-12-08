@@ -224,14 +224,42 @@ impl Panel for MathPanel {
             }
         }
 
+        // View-axis traces (`x-<scope>` / `y-<scope>`) are regenerated
+        // wholesale every frame rather than appended, so defs consuming them
+        // must recompute fully: the incremental `after` cutoff would skip
+        // their shifted timestamps and leave stale output.  Volatility
+        // cascades — a def whose inputs include another def's volatile
+        // output is itself volatile.
+        let mut volatile: std::collections::HashSet<TraceRef> =
+            data.traces.view_trace_names.clone();
         for def in self.math_traces.iter_mut() {
+            let volatile_in = def.input_trace_names().iter().any(|n| {
+                volatile.contains(n)
+                    || data
+                        .traces
+                        .vectors
+                        .group(n)
+                        .is_some_and(|g| g.elements.iter().any(|e| volatile.contains(e)))
+            });
+            if volatile_in {
+                // Drop this def's previous outputs from the source map so
+                // `compute_outputs` sees empty tails and rebuilds the whole
+                // union grid instead of only timestamps past `after`.
+                for name in def.output_trace_names(&data.traces.vectors) {
+                    self.sources.remove(&name);
+                }
+            }
             let outs = def.compute_outputs(&self.sources, &data.traces.vectors);
             let formula = def.math_formula_string();
+            let produced: Vec<TraceRef> = outs.iter().map(|(n, _)| n.clone()).collect();
             for (name, out) in outs {
                 let tr = data.get_trace_or_new(&name);
                 tr.set_live_points(&out);
                 tr.info = formula.clone();
                 self.sources.insert(name, out);
+            }
+            if volatile_in {
+                volatile.extend(produced);
             }
             // Group-output defs (vector ops, vector/matrix formulas)
             // declare their element group so the results group in the
@@ -252,7 +280,16 @@ impl Panel for MathPanel {
         self.snap_sources.retain(|name, _| needed.contains(name));
         for (name, tr) in data.traces.traces_iter() {
             if needed.contains(name) {
-                if let Some(d) = tr.snap.as_ref() {
+                // View-axis traces never take snapshots; while paused their
+                // bounds (and thus points) are frozen, so the live buffer is
+                // the correct snapshot source.
+                let d = tr.snap.as_ref().or_else(|| {
+                    data.traces
+                        .view_trace_names
+                        .contains(name)
+                        .then_some(&tr.live)
+                });
+                if let Some(d) = d {
                     let buf = self.snap_sources.entry(name.clone()).or_default();
                     sync_source_buffer(buf, d);
                 } else {

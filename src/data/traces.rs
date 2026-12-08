@@ -3,7 +3,7 @@
 use crate::data::trace_look::TraceLook;
 use crate::sink::PlotCommand;
 use serde::{Deserialize, Serialize};
-use std::collections::{hash_map::Entry, HashMap, VecDeque};
+use std::collections::{hash_map::Entry, HashMap, HashSet, VecDeque};
 
 /// Identifier for a trace by name.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -136,6 +136,12 @@ pub struct TracesCollection {
     /// Declared vector/matrix trace groups. Elements are ordinary traces
     /// named `base[i]` / `base[r,c]`; see [`crate::data::vector`].
     pub vectors: crate::data::vector::VectorRegistry,
+    /// Names of the `x-<scope>` / `y-<scope>` view-axis traces currently
+    /// maintained by scope panels.  These buffers are regenerated wholesale
+    /// every frame (not appended), so consumers that assume tail-append
+    /// semantics — e.g. the math panel's incremental evaluation — must treat
+    /// them as volatile inputs.
+    pub view_trace_names: HashSet<TraceRef>,
 }
 
 impl Default for TracesCollection {
@@ -152,6 +158,7 @@ impl Default for TracesCollection {
             pending_styles: HashMap::new(),
             pending_display_names: HashMap::new(),
             vectors: crate::data::vector::VectorRegistry::default(),
+            view_trace_names: HashSet::new(),
         }
     }
 }
@@ -585,6 +592,7 @@ impl TracesCollection {
 
     pub fn remove_trace(&mut self, name: &TraceRef) {
         self.traces.remove(name);
+        self.view_trace_names.remove(name);
     }
 
     pub fn get_trace_or_new(&mut self, name: &TraceRef) -> &mut TraceData {

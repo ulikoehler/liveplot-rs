@@ -119,6 +119,77 @@ fn view_trace_flags_roundtrip_serde() {
 }
 
 #[test]
+fn view_trace_math_recomputes_on_bounds_change() {
+    use liveplot::data::math::{MathKind, MathTrace};
+    use liveplot::panels::MathPanel;
+
+    let mut bed = make_test_bed();
+    {
+        let s = scope_mut(&mut bed, 0);
+        s.scope_type = ScopeType::XYScope;
+        s.name = "View".to_string();
+        s.x_axis.bounds = (10.0, 20.0);
+        s.x_axis.auto_fit = false;
+        s.view_x_trace = true;
+    }
+    {
+        let mp = find_panel_mut::<MathPanel>(&mut bed).unwrap();
+        mp.set_math_traces(vec![
+            MathTrace::new(
+                TraceRef("dbl".into()),
+                MathKind::Formula {
+                    expr: "2*{x-View}".into(),
+                },
+            ),
+            // Chained def — must also fully recompute (volatile cascades).
+            MathTrace::new(
+                TraceRef("dbl2".into()),
+                MathKind::Formula {
+                    expr: "{dbl}*3".into(),
+                },
+            ),
+        ]);
+    }
+    steps(&mut bed, 3);
+
+    let pts = |bed: &TestBed, name: &str| -> Vec<[f64; 2]> {
+        bed.harness
+            .state()
+            .traces_data
+            .traces_iter()
+            .find(|(n, _)| n.0 == name)
+            .map(|(_, t)| t.live.iter().copied().collect())
+            .unwrap_or_default()
+    };
+
+    let out = pts(&bed, "dbl");
+    assert_eq!(out.len(), 512, "expected one output per view sample");
+    assert!((out[0][0] - 10.0).abs() < 1e-9 && (out[0][1] - 20.0).abs() < 1e-9);
+    assert!((out[511][0] - 20.0).abs() < 1e-9 && (out[511][1] - 40.0).abs() < 1e-9);
+    let chained = pts(&bed, "dbl2");
+    assert!((chained[511][1] - 120.0).abs() < 1e-9);
+
+    // Pan/zoom replaces the view trace wholesale — the math outputs must
+    // follow instead of keeping the old grid (the incremental `after`
+    // cutoff used to skip every shifted timestamp).
+    scope_mut(&mut bed, 0).x_axis.bounds = (0.0, 5.0);
+    steps(&mut bed, 3);
+
+    let out = pts(&bed, "dbl");
+    assert_eq!(out.len(), 512);
+    assert!(
+        out.iter().all(|p| p[0] >= -1e-9 && p[0] <= 5.0 + 1e-9),
+        "stale points survived the bounds change: {:?}",
+        &out[..3]
+    );
+    assert!((out[0][1] - 0.0).abs() < 1e-9);
+    assert!((out[511][1] - 10.0).abs() < 1e-9);
+    let chained = pts(&bed, "dbl2");
+    assert!(chained.iter().all(|p| p[0] <= 5.0 + 1e-9));
+    assert!((chained[511][1] - 30.0).abs() < 1e-9);
+}
+
+#[test]
 fn scopes_have_independent_state() {
     let mut bed = make_test_bed();
     bed.harness.state_mut().liveplot_panel.add_scope();

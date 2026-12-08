@@ -20,11 +20,6 @@ pub struct LiveplotPanel {
     event_ctrl_cache: Option<crate::events::EventController>,
     /// Set to true when a structural change occurs (add/remove scope).
     pub(crate) structure_changed: bool,
-    /// Names of the `x-<scope>` / `y-<scope>` view-axis traces this panel
-    /// currently maintains. Only these are ever removed by
-    /// [`sync_view_traces`](Self::sync_view_traces) — user traces that
-    /// happen to share the naming scheme are left alone.
-    view_trace_names: HashSet<TraceRef>,
 }
 
 impl Default for LiveplotPanel {
@@ -61,7 +56,6 @@ impl LiveplotPanel {
             next_scope_idx: 1,
             event_ctrl_cache: None,
             structure_changed: false,
-            view_trace_names: HashSet::new(),
         }
     }
     /// Get immutable references to all scope data, sorted by id.
@@ -201,14 +195,15 @@ impl LiveplotPanel {
             wanted.iter().map(|(n, _)| n.clone()).collect();
 
         // Drop view traces that are no longer wanted (flag switched off,
-        // scope deleted, renamed, or switched back to time mode).
-        let stale: Vec<TraceRef> = self
+        // scope deleted, renamed, or switched back to time mode).  The set
+        // of panel-maintained names lives on `TracesCollection` so other
+        // consumers (e.g. the math panel) can tell volatile inputs apart.
+        let stale: Vec<TraceRef> = traces
             .view_trace_names
             .difference(&wanted_names)
             .cloned()
             .collect();
         for name in stale {
-            self.view_trace_names.remove(&name);
             traces.remove_trace(&name);
         }
 
@@ -219,7 +214,7 @@ impl LiveplotPanel {
                 tr.info = "axis view".to_string();
             }
             tr.set_live_points(&points);
-            self.view_trace_names.insert(name);
+            traces.view_trace_names.insert(name);
         }
     }
 
