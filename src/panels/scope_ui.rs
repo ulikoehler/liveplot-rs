@@ -787,6 +787,41 @@ impl ScopePanel {
             self.last_y_fit_width = response.response.rect.width();
         });
 
+        // XYZ scopes use a third independent data axis. Keep the controls
+        // compact: the renderer mirrors auto-fitted scene bounds into these
+        // fields, so disabling auto-fit starts from the current range.
+        if self.data.scope_type == ScopeType::XYZScope {
+            ui.separator();
+            ui.horizontal(|ui| {
+                let mut z_min_tmp = self.data.z_axis.bounds.0;
+                let mut z_max_tmp = self.data.z_axis.bounds.1;
+                let z_range = z_max_tmp - z_min_tmp;
+                ui.strong("Z-Axis");
+                ui.label("Min:");
+                let r1 = ui.add(
+                    egui::DragValue::new(&mut z_min_tmp)
+                        .speed(0.1)
+                        .custom_formatter(|n, _| self.data.z_axis.format_value(n, Some(z_range))),
+                );
+                ui.label("Max:");
+                let r2 = ui.add(
+                    egui::DragValue::new(&mut z_max_tmp)
+                        .speed(0.1)
+                        .custom_formatter(|n, _| self.data.z_axis.format_value(n, Some(z_range))),
+                );
+                if (r1.changed() || r2.changed()) && z_min_tmp < z_max_tmp {
+                    self.data.z_axis.bounds.0 = z_min_tmp;
+                    self.data.z_axis.bounds.1 = z_max_tmp;
+                }
+                if ui
+                    .checkbox(&mut self.data.z_axis.auto_fit, "Auto Fit Z")
+                    .changed()
+                {
+                    ui.close();
+                }
+            });
+        }
+
         if show_menu_only_options {
             if ui
                 .checkbox(&mut self.data.y_axis.log_scale, "Log scale")

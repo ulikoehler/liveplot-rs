@@ -1,7 +1,7 @@
 use crate::data::data::LivePlotRequests;
 use crate::data::scene3d::{
-    Axis3DSource, Color3DSource, Surface3DDef, SurfaceGeometry3D, SurfaceTimeMode3D,
-    XyzSeriesBinding,
+    Axis3DSource, Color3DSource, ColorMap3D, Surface3DDef, SurfaceGeometry3D,
+    SurfaceTimeMode3D, XyzSeriesBinding,
 };
 use crate::data::scope::{AxisType, LegendPosition, ScopeData, ScopeType, TimeFormat, ValueFormat};
 use crate::data::trace_look::TraceLook;
@@ -427,19 +427,51 @@ impl ScopeSettingsUiPanel {
             scope.xyz_series.remove(idx);
             *scope_changed = true;
         }
-        if ui.button("Add XYZ series").clicked() {
-            scope.xyz_series.push(XyzSeriesBinding {
-                look: TraceLook::new(scope.xyz_series.len()),
-                ..Default::default()
-            });
-            *scope_changed = true;
-        }
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Add XYZ series").clicked() {
+                scope.xyz_series.push(XyzSeriesBinding {
+                    look: TraceLook::new(scope.xyz_series.len()),
+                    ..Default::default()
+                });
+                *scope_changed = true;
+            }
+            if ui
+                .button("Add XY-time series")
+                .on_hover_text("Preset for a trajectory in (x, y, t); uses the first two traces assigned to this scope when available")
+                .clicked()
+            {
+                let mut series = XyzSeriesBinding {
+                    z: Axis3DSource::Time,
+                    color: Color3DSource::Time,
+                    look: TraceLook::new(scope.xyz_series.len()),
+                    ..Default::default()
+                };
+                if let Some(x) = scope.trace_order.first() {
+                    series.x = Axis3DSource::Trace(x.clone());
+                }
+                if let Some(y) = scope.trace_order.get(1) {
+                    series.y = Axis3DSource::Trace(y.clone());
+                }
+                scope.xyz_series.push(series);
+                *scope_changed = true;
+            }
+        });
 
         ui.separator();
         ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new("Math surfaces").strong());
             ui.checkbox(&mut scope.color_axis.enabled, "Color axis");
             ui.checkbox(&mut scope.color_axis.auto_fit, "Auto color fit");
+            ui.checkbox(&mut scope.color_axis.log_scale, "Log color");
+            ui.label("Map:");
+            let mut colormap = scope.color_axis.colormap;
+            ui.selectable_value(&mut colormap, ColorMap3D::Viridis, "viridis");
+            ui.selectable_value(&mut colormap, ColorMap3D::Turbo, "turbo");
+            ui.selectable_value(&mut colormap, ColorMap3D::Grayscale, "gray");
+            if colormap != scope.color_axis.colormap {
+                scope.color_axis.colormap = colormap;
+                *scope_changed = true;
+            }
         });
         ui.horizontal_wrapped(|ui| {
             ui.label("Color min/max:");
@@ -553,10 +585,40 @@ impl ScopeSettingsUiPanel {
             scope.surfaces3d.remove(idx);
             *scope_changed = true;
         }
-        if ui.button("Add math surface").clicked() {
-            scope.surfaces3d.push(Surface3DDef::default());
-            *scope_changed = true;
-        }
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Add math surface").clicked() {
+                scope.surfaces3d.push(Surface3DDef::default());
+                *scope_changed = true;
+            }
+            let vector_groups: Vec<_> = traces_collection.vectors.groups().collect();
+            if let Some(group) = vector_groups.first() {
+                let base = group.base.0.clone();
+                let n = group.shape.len();
+                if ui
+                    .button("Add vector waterfall")
+                    .on_hover_text(format!("Rolling (x,t,z) surface using declared vector `{base}`"))
+                    .clicked()
+                {
+                    scope.surfaces3d.push(Surface3DDef::rolling_vector_waterfall(base, n, 10.0));
+                    *scope_changed = true;
+                }
+            }
+            if vector_groups.len() >= 2 {
+                let xbase = vector_groups[0].base.0.clone();
+                let ybase = vector_groups[1].base.0.clone();
+                let n = vector_groups[0].shape.len().min(vector_groups[1].shape.len());
+                if ui
+                    .button("Add XY time stack")
+                    .on_hover_text(format!("Stacked (x,y) time snapshots using `{xbase}` and `{ybase}`"))
+                    .clicked()
+                {
+                    scope.surfaces3d.push(Surface3DDef::stacked_vector_xy_snapshots(
+                        xbase, ybase, n, 32, 0.1,
+                    ));
+                    *scope_changed = true;
+                }
+            }
+        });
     }
     fn render_scope_settings(
         &mut self,

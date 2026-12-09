@@ -564,6 +564,26 @@ pub fn render_xyz_scope(
     }
     let scene: &Scene3D = &data.scene3d_cache.as_ref().unwrap().1;
 
+    // Mirror auto-fitted scene bounds back into the axis settings. Besides
+    // making the numeric controls meaningful, this lets users disable auto-fit
+    // and immediately edit from the current range instead of the 0..1 default.
+    if let Some(scene_bounds) = scene.bounds {
+        for axis_index in 0..3 {
+            let lo = scene_bounds.0[axis_index];
+            let hi = scene_bounds.1[axis_index];
+            if lo.is_finite() && hi.is_finite() && hi > lo {
+                let axis = match axis_index {
+                    0 => &mut data.x_axis,
+                    1 => &mut data.y_axis,
+                    _ => &mut data.z_axis,
+                };
+                if axis.auto_fit {
+                    axis.bounds = (lo, hi);
+                }
+            }
+        }
+    }
+
     if data.color_axis.auto_fit {
         if let Some((mut lo, mut hi)) = scene.color_bounds {
             if (hi - lo).abs() <= 1e-12 {
