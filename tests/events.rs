@@ -182,12 +182,17 @@ fn plot_event_carries_metadata() {
     evt.measurement = Some(MeasurementMeta {
         point_index: 0,
         point: [1.5, 2.5],
+        point3d: None,
         p1: Some([1.5, 2.5]),
         p2: None,
+        p1_3d: None,
+        p2_3d: None,
         delta_x: None,
         delta_y: None,
+        delta_z: None,
         slope: None,
         distance: None,
+        distance3d: None,
         measurement_name: Some("M1".into()),
         trace: Some(TraceRef("signal".into())),
     });

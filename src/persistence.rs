@@ -12,8 +12,8 @@ use crate::data::fft::FFTWindow;
 use crate::data::math::MathTrace;
 use crate::data::measurement::Measurement;
 use crate::data::scene3d::{
-    Axis3DSource, Camera3DState, Color3DSource, ColorAxisSettings, ColorMap3D,
-    Surface3DDef, SurfaceGeometry3D, SurfaceTimeMode3D, XyzSeriesBinding,
+    Axis3DSource, Camera3DState, Color3DSource, ColorAxisSettings, ColorMap3D, Surface3DDef,
+    SurfaceGeometry3D, SurfaceTimeMode3D, XyzSeriesBinding,
 };
 use crate::data::scope::{AxisSettings, ScopeData, ScopeType};
 use crate::data::thresholds::{ThresholdDef, ThresholdKind};
@@ -462,7 +462,6 @@ impl ThresholdSerde {
     }
 }
 
-
 // ---------- 3D scope serializable mirror types ----------
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -515,7 +514,9 @@ impl From<&Color3DSource> for Color3DSourceSerde {
             Color3DSource::Time => Self::Time,
             Color3DSource::Trace(t) => Self::Trace { trace: t.0.clone() },
             Color3DSource::Constant(v) => Self::Constant { value: *v },
-            Color3DSource::Expression(expr) => Self::Expression { expression: expr.clone() },
+            Color3DSource::Expression(expr) => Self::Expression {
+                expression: expr.clone(),
+            },
         }
     }
 }
@@ -548,8 +549,12 @@ pub struct XyzSeriesSerde {
     pub visible: bool,
 }
 
-fn default_xyz_max_render_points() -> usize { 2_000 }
-fn default_true() -> bool { true }
+fn default_xyz_max_render_points() -> usize {
+    2_000
+}
+fn default_true() -> bool {
+    true
+}
 
 impl From<&XyzSeriesBinding> for XyzSeriesSerde {
     fn from(series: &XyzSeriesBinding) -> Self {
@@ -609,7 +614,6 @@ impl From<SurfaceTimeMode3DSerde> for SurfaceTimeMode3D {
     }
 }
 
-
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SurfaceGeometry3DSerde {
@@ -661,9 +665,15 @@ pub struct Surface3DDefSerde {
     pub visible: bool,
 }
 
-fn default_surface_resolution() -> usize { 65 }
-fn default_uv_range() -> [f64; 2] { [-1.0, 1.0] }
-fn default_surface_time_window() -> f64 { 10.0 }
+fn default_surface_resolution() -> usize {
+    65
+}
+fn default_uv_range() -> [f64; 2] {
+    [-1.0, 1.0]
+}
+fn default_surface_time_window() -> f64 {
+    10.0
+}
 
 impl From<&Surface3DDef> for Surface3DDefSerde {
     fn from(surface: &Surface3DDef) -> Self {
@@ -755,7 +765,9 @@ pub struct ColorAxisSettingsSerde {
     pub colormap: Option<ColorMap3DSerde>,
 }
 
-fn default_color_bounds() -> [f64; 2] { [0.0, 1.0] }
+fn default_color_bounds() -> [f64; 2] {
+    [0.0, 1.0]
+}
 
 impl From<&ColorAxisSettings> for ColorAxisSettingsSerde {
     fn from(axis: &ColorAxisSettings) -> Self {
@@ -795,9 +807,15 @@ pub struct Camera3DStateSerde {
     pub center: Option<[f64; 3]>,
 }
 
-fn default_camera_yaw() -> f32 { -0.75 }
-fn default_camera_pitch() -> f32 { 0.55 }
-fn default_one_f32() -> f32 { 1.0 }
+fn default_camera_yaw() -> f32 {
+    -0.75
+}
+fn default_camera_pitch() -> f32 {
+    0.55
+}
+fn default_one_f32() -> f32 {
+    1.0
+}
 
 impl From<&Camera3DState> for Camera3DStateSerde {
     fn from(camera: &Camera3DState) -> Self {
@@ -1095,6 +1113,8 @@ pub struct MarkerSerde {
     pub name: String,
     #[serde(default)]
     pub point: Option<[f64; 2]>,
+    #[serde(default)]
+    pub point3d: Option<[f64; 3]>,
     pub color_rgba: [u8; 4],
     #[serde(default = "default_true")]
     pub visible: bool,
@@ -1112,8 +1132,6 @@ pub struct MarkerSerde {
     pub scope_id: Option<usize>,
 }
 
-
-
 fn default_ser_marker_shape() -> SerMarkerShape {
     SerMarkerShape::Circle
 }
@@ -1123,6 +1141,7 @@ impl From<&crate::data::marker::Marker> for MarkerSerde {
         Self {
             name: m.name.clone(),
             point: m.point,
+            point3d: m.point3d,
             color_rgba: [m.color.r(), m.color.g(), m.color.b(), m.color.a()],
             visible: m.visible,
             show_point: m.show_point,
@@ -1141,6 +1160,7 @@ impl MarkerSerde {
         crate::data::marker::Marker {
             name: self.name,
             point: self.point,
+            point3d: self.point3d,
             color: egui::Color32::from_rgba_unmultiplied(
                 self.color_rgba[0],
                 self.color_rgba[1],
@@ -1414,8 +1434,12 @@ mod tests {
     fn xyz_scope_state_roundtrips() {
         let mut scope = ScopeData::default();
         scope.scope_type = ScopeType::XYZScope;
-        scope.xyz_series.push(crate::data::scene3d::XyzSeriesBinding::xy_time("x", "y"));
-        scope.surfaces3d.push(Surface3DDef::rolling_vector_waterfall("sig", 8, 5.0));
+        scope
+            .xyz_series
+            .push(crate::data::scene3d::XyzSeriesBinding::xy_time("x", "y"));
+        scope
+            .surfaces3d
+            .push(Surface3DDef::rolling_vector_waterfall("sig", 8, 5.0));
         scope.camera3d.zoom = 2.5;
 
         let serde_state = ScopeStateSerde::from(&scope);
@@ -1429,5 +1453,28 @@ mod tests {
         assert_eq!(restored.surfaces3d.len(), 1);
         assert_eq!(restored.surfaces3d[0].cols, 8);
         assert_eq!(restored.camera3d.zoom, 2.5);
+    }
+
+    #[test]
+    fn xyz_measurement_and_marker_state_roundtrips() {
+        let mut measurement = crate::data::measurement::Measurement::new("M3");
+        measurement.set_point1_3d([1.0, 2.0, 3.0]);
+        measurement.set_point2_3d([4.0, 5.0, 6.0]);
+        let json = serde_json::to_string(&measurement).unwrap();
+        let decoded: crate::data::measurement::Measurement = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            decoded.get_points3d(),
+            (Some([1.0, 2.0, 3.0]), Some([4.0, 5.0, 6.0]))
+        );
+
+        let mut marker = crate::data::marker::Marker::new("K3", 0);
+        marker.point = Some([1.0, 2.0]);
+        marker.point3d = Some([1.0, 2.0, 3.0]);
+        let serde_marker = MarkerSerde::from(&marker);
+        let json = serde_json::to_string(&serde_marker).unwrap();
+        let decoded: MarkerSerde = serde_json::from_str(&json).unwrap();
+        let restored = decoded.into_marker();
+        assert_eq!(restored.point, Some([1.0, 2.0]));
+        assert_eq!(restored.point3d, Some([1.0, 2.0, 3.0]));
     }
 }

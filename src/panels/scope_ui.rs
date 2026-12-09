@@ -568,7 +568,12 @@ impl ScopePanel {
                     .on_hover_text("Fit X to visible data")
                     .clicked()
                 {
-                    self.data.fit_x_bounds(traces, false);
+                    if self.data.scope_type == ScopeType::XYZScope {
+                        self.data.x_axis.auto_fit = true;
+                        self.data.xyz_stable_bounds = None;
+                    } else {
+                        self.data.fit_x_bounds(traces, false);
+                    }
                     ui.close();
                 }
 
@@ -762,7 +767,12 @@ impl ScopePanel {
                     .on_hover_text("Fit Y to visible data")
                     .clicked()
                 {
-                    self.data.fit_y_bounds(traces, false);
+                    if self.data.scope_type == ScopeType::XYZScope {
+                        self.data.y_axis.auto_fit = true;
+                        self.data.xyz_stable_bounds = None;
+                    } else {
+                        self.data.fit_y_bounds(traces, false);
+                    }
                     ui.close();
                 }
 
@@ -963,7 +973,11 @@ impl ScopePanel {
             .on_hover_text("Fit both axes to visible data")
             .clicked()
         {
-            self.data.fit_bounds(traces, false);
+            if self.data.scope_type == ScopeType::XYZScope {
+                self.data.fit_xyz_view();
+            } else {
+                self.data.fit_bounds(traces, false);
+            }
             // Emit fit-to-view event
             if let Some(ctrl) = &self.event_ctrl {
                 let mut evt = crate::events::PlotEvent::new(
@@ -1378,12 +1392,8 @@ impl ScopePanel {
                 let Some(tr) = traces.get_trace(name) else {
                     continue;
                 };
-                let legend_label = trace_legend_label(
-                    self.data.show_info_in_legend,
-                    traces,
-                    name,
-                    &tr.info,
-                );
+                let legend_label =
+                    trace_legend_label(self.data.show_info_in_legend, traces, name, &tr.info);
                 legend_entries.push(crate::panels::scope_legend::LegendEntryData {
                     id: crate::panels::scope_legend::trace_item_id(name),
                     label: legend_label.clone(),
@@ -1535,7 +1545,11 @@ impl ScopePanel {
             if let Some(hovered_id) = self.legend_hovered_item {
                 if ui.input(|i| i.pointer.secondary_clicked()) && resp.contains_pointer() {
                     let hidden = &mut self.data.legend_hidden_items;
-                    crate::panels::scope_legend::isolate_legend_entry(&legend_entries, hovered_id, hidden);
+                    crate::panels::scope_legend::isolate_legend_entry(
+                        &legend_entries,
+                        hovered_id,
+                        hidden,
+                    );
                     // Mirror into PlotMemory when present (hybrid use).
                     if let Some(mut mem) = egui_plot::PlotMemory::load(ui.ctx(), plot_id) {
                         mem.hidden_items.clear();
@@ -1652,7 +1666,17 @@ impl ScopePanel {
         self.data.plot_id = Some(plot_id);
 
         if self.data.scope_type == ScopeType::XYZScope {
-            crate::panels::scope3d_render::render_xyz_scope(ui, &mut self.data, traces);
+            let event_ctrl = self.event_ctrl.clone();
+            let output = crate::panels::scope3d_render::render_xyz_scope(
+                ui,
+                &mut self.data,
+                traces,
+                &mut draw_overlays,
+                event_ctrl.as_ref(),
+            );
+            if let Some(paused) = output.pause_change {
+                self.pending_pause = Some(paused);
+            }
             return;
         }
 
@@ -2542,21 +2566,31 @@ impl ScopePanel {
                                 }
                                 let mut look = TraceLook::default();
                                 if self.data.xyz_series.is_empty()
-                                    || !empty_slot(&self.data.xyz_series.last().expect("non-empty").z)
+                                    || !empty_slot(
+                                        &self.data.xyz_series.last().expect("non-empty").z,
+                                    )
                                 {
                                     look.visible = true;
-                                    self.data.xyz_series.push(crate::data::scene3d::XyzSeriesBinding {
-                                        look,
-                                        ..Default::default()
-                                    });
+                                    self.data.xyz_series.push(
+                                        crate::data::scene3d::XyzSeriesBinding {
+                                            look,
+                                            ..Default::default()
+                                        },
+                                    );
                                 }
                                 if let Some(series) = self.data.xyz_series.last_mut() {
                                     if empty_slot(&series.x) {
-                                        series.x = crate::data::scene3d::Axis3DSource::Trace(trace.clone());
+                                        series.x = crate::data::scene3d::Axis3DSource::Trace(
+                                            trace.clone(),
+                                        );
                                     } else if empty_slot(&series.y) {
-                                        series.y = crate::data::scene3d::Axis3DSource::Trace(trace.clone());
+                                        series.y = crate::data::scene3d::Axis3DSource::Trace(
+                                            trace.clone(),
+                                        );
                                     } else if empty_slot(&series.z) {
-                                        series.z = crate::data::scene3d::Axis3DSource::Trace(trace.clone());
+                                        series.z = crate::data::scene3d::Axis3DSource::Trace(
+                                            trace.clone(),
+                                        );
                                     }
                                 }
                                 self.data.scene3d_cache = None;
@@ -2855,7 +2889,11 @@ impl ScopePanel {
     }
 
     pub fn fit_all(&mut self, traces: &TracesCollection) {
-        self.data.fit_bounds(traces, false);
+        if self.data.scope_type == ScopeType::XYZScope {
+            self.data.fit_xyz_view();
+        } else {
+            self.data.fit_bounds(traces, false);
+        }
     }
 }
 

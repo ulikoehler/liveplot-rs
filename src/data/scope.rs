@@ -266,6 +266,12 @@ pub struct ScopeData {
     pub camera3d: Camera3DState,
     /// Revision-keyed CPU scene cache for XYZ scopes. Transient runtime state.
     pub scene3d_cache: Option<(u64, crate::data::scene3d::Scene3D)>,
+    /// Temporally smoothed auto-fit bounds used by the XYZ renderer. Keeping
+    /// this separate from the raw scene bounds prevents per-chunk extrema
+    /// jitter from visibly pumping the normalization cube.
+    pub xyz_stable_bounds: Option<([f64; 3], [f64; 3])>,
+    /// Temporally smoothed scalar-color bounds for XYZ scopes.
+    pub xyz_stable_color_bounds: Option<(f64, f64)>,
     pub paused: bool,
     pub show_legend: bool,
     /// When `true`, the legend is unconditionally hidden regardless of `show_legend`.
@@ -279,6 +285,8 @@ pub struct ScopeData {
 
     pub trace_order: Vec<TraceRef>,
     pub clicked_point: Option<[f64; 2]>,
+    /// Full XYZ coordinates when `clicked_point` was picked in an XYZ scope.
+    pub clicked_point3d: Option<[f64; 3]>,
     pub clicked_screen_pos: Option<[f32; 2]>,
     /// When `true`, clicking while paused sets `clicked_point` without resuming.
     /// Set by the measurement panel when measurements exist.
@@ -373,6 +381,8 @@ impl Default for ScopeData {
             surfaces3d: Vec::new(),
             camera3d: Camera3DState::default(),
             scene3d_cache: None,
+            xyz_stable_bounds: None,
+            xyz_stable_color_bounds: None,
             paused: false,
             show_legend: true,
             force_hide_legend: false,
@@ -381,6 +391,7 @@ impl Default for ScopeData {
             show_grid: true,
             trace_order: Vec::new(),
             clicked_point: None,
+            clicked_point3d: None,
             clicked_screen_pos: None,
             measurement_active: false,
             pause_on_click: false,
@@ -432,7 +443,8 @@ impl ScopeData {
                     *axis = crate::data::scene3d::Axis3DSource::Constant(0.0);
                 }
             }
-            if matches!(&series.color, crate::data::scene3d::Color3DSource::Trace(t) if t == trace) {
+            if matches!(&series.color, crate::data::scene3d::Color3DSource::Trace(t) if t == trace)
+            {
                 series.color = crate::data::scene3d::Color3DSource::Fixed;
             }
         }
@@ -571,9 +583,7 @@ impl ScopeData {
             .xy_pairs
             .iter()
             .filter(|(x, y, _)| {
-                let touches = |t: &Option<TraceRef>| {
-                    t.as_ref().is_some_and(|t| paired.contains(t))
-                };
+                let touches = |t: &Option<TraceRef>| t.as_ref().is_some_and(|t| paired.contains(t));
                 !touches(x) && !touches(y)
             })
             .cloned()
@@ -661,8 +671,12 @@ impl ScopeData {
         // refit — their buffers are bounded by the FFT size, so the
         // O(points) fit the cache exists to avoid is cheap here.
         let is_xy = self.scope_type == ScopeType::XYScope;
+        // XYZ bounds are derived from the joined 3D scene by the XYZ renderer.
+        // Running the 2D trace-wise fit here is both wasted CPU and a source of
+        // normalization flicker because it does not understand axis bindings.
+        let is_xyz = self.scope_type == ScopeType::XYZScope;
 
-        if self.x_axis.auto_fit {
+        if self.x_axis.auto_fit && !is_xyz {
             let key = (total_pts, max_ts);
             if is_xy || self.cached_x_fit_key != Some(key) {
                 self.fit_x_bounds(traces, self.x_axis.keep_max_fit);
@@ -672,7 +686,7 @@ impl ScopeData {
 
         self.live_update(traces);
 
-        if self.y_axis.auto_fit {
+        if self.y_axis.auto_fit && !is_xyz {
             let key = (total_pts, max_ts);
             if is_xy || self.cached_y_fit_key != Some(key) {
                 self.fit_y_bounds(traces, self.y_axis.keep_max_fit);
@@ -941,6 +955,19 @@ impl ScopeData {
     pub fn fit_bounds(&mut self, traces: &TracesCollection, not_shrink: bool) {
         self.fit_x_bounds(traces, not_shrink);
         self.fit_y_bounds(traces, not_shrink);
+    }
+
+    /// Fit an XYZ scope to the current scene. Spatial fitting is performed by
+    /// the XYZ renderer because only it knows the joined axis bindings; this
+    /// reset re-enables auto-fit, drops smoothed bounds, and recenters the
+    /// orbit camera so the next frame frames the whole scene.
+    pub fn fit_xyz_view(&mut self) {
+        self.x_axis.auto_fit = true;
+        self.y_axis.auto_fit = true;
+        self.z_axis.auto_fit = true;
+        self.xyz_stable_bounds = None;
+        self.xyz_stable_color_bounds = None;
+        self.camera3d = Default::default();
     }
 
     pub fn get_drawn_points(

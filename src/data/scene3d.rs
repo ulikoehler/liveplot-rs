@@ -298,9 +298,9 @@ impl Default for Camera3DState {
 pub struct LineInstance3D {
     pub label: String,
     /// Row-major XYZ triples.
-    pub positions: Vec<[f32; 3]>,
+    pub positions: Vec<[f64; 3]>,
     /// Per-point scalar color values. Empty means fixed-color rendering.
-    pub color_values: Vec<f32>,
+    pub color_values: Vec<f64>,
     pub look: TraceLook,
 }
 
@@ -313,9 +313,9 @@ pub struct SurfaceInstance3D {
     pub cols: usize,
     pub geometry: SurfaceGeometry3D,
     /// `rows * cols` row-major XYZ triples. Non-finite vertices create holes.
-    pub positions: Vec<[f32; 3]>,
+    pub positions: Vec<[f64; 3]>,
     /// `rows * cols` scalar color values.
-    pub color_values: Vec<f32>,
+    pub color_values: Vec<f64>,
 }
 
 /// CPU-side scene ready for projection/rendering.
@@ -535,9 +535,9 @@ pub fn build_line_instance(
             continue;
         }
 
-        positions.push([x as f32, y as f32, z as f32]);
+        positions.push([x, y, z]);
         if has_scalar_color {
-            color_values.push(c as f32);
+            color_values.push(c);
         }
     }
 
@@ -804,8 +804,8 @@ pub fn evaluate_surface(
             let c = color_ast
                 .as_ref()
                 .map_or(ctx.z, |ast| eval_spatial(ast, &mut ctx));
-            positions.push([ctx.x as f32, ctx.y as f32, ctx.z as f32]);
-            color_values.push(c as f32);
+            positions.push([ctx.x, ctx.y, ctx.z]);
+            color_values.push(c);
         }
     }
 
@@ -820,28 +820,26 @@ pub fn evaluate_surface(
 }
 
 #[inline]
-fn extend_bounds(bounds: &mut Option<([f64; 3], [f64; 3])>, p: [f32; 3]) {
+fn extend_bounds(bounds: &mut Option<([f64; 3], [f64; 3])>, p: [f64; 3]) {
     if !p.iter().all(|v| v.is_finite()) {
         return;
     }
-    let p64 = [p[0] as f64, p[1] as f64, p[2] as f64];
     match bounds {
-        None => *bounds = Some((p64, p64)),
+        None => *bounds = Some((p, p)),
         Some((min, max)) => {
             for i in 0..3 {
-                min[i] = min[i].min(p64[i]);
-                max[i] = max[i].max(p64[i]);
+                min[i] = min[i].min(p[i]);
+                max[i] = max[i].max(p[i]);
             }
         }
     }
 }
 
 #[inline]
-fn extend_color_bounds(bounds: &mut Option<(f64, f64)>, v: f32) {
+fn extend_color_bounds(bounds: &mut Option<(f64, f64)>, v: f64) {
     if !v.is_finite() {
         return;
     }
-    let v = v as f64;
     match bounds {
         None => *bounds = Some((v, v)),
         Some((min, max)) => {
@@ -1110,6 +1108,28 @@ mod tests {
         assert_eq!(line.positions[0], [2.0, 3.0, 1.0]);
         assert_eq!(line.positions[1], [4.0, 5.0, 2.0]);
         assert_eq!(line.color_values, vec![1.0, 2.0]);
+    }
+
+    #[test]
+    fn xy_time_positions_preserve_epoch_timestamp_precision() {
+        let mut traces = TracesCollection::default();
+        let base = 1_700_000_000.0;
+        add_trace(
+            &mut traces,
+            "x",
+            &[[base + 0.001, 2.0], [base + 0.002, 4.0]],
+        );
+        add_trace(
+            &mut traces,
+            "y",
+            &[[base + 0.001, 3.0], [base + 0.002, 5.0]],
+        );
+        let binding = XyzSeriesBinding::xy_time("x", "y");
+        let line = build_line_instance(&binding, &traces, false).unwrap();
+        assert_eq!(line.positions[0][2], base + 0.001);
+        assert_eq!(line.positions[1][2], base + 0.002);
+        assert_eq!(line.color_values[0], base + 0.001);
+        assert_eq!(line.color_values[1], base + 0.002);
     }
 
     #[test]

@@ -284,7 +284,11 @@ impl<'a> LivePlotData<'a> {
     pub fn fit_all_bounds(&mut self) {
         for scope in self.scope_data.iter_mut() {
             let scope = &mut **scope;
-            scope.fit_bounds(&*self.traces, false);
+            if scope.scope_type == crate::data::scope::ScopeType::XYZScope {
+                scope.fit_xyz_view();
+            } else {
+                scope.fit_bounds(&*self.traces, false);
+            }
         }
     }
 

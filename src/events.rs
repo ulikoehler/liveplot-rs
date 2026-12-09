@@ -305,17 +305,25 @@ pub struct MeasurementMeta {
     pub point_index: usize,
     /// Coordinates of the point that was set.
     pub point: [f64; 2],
+    /// Full XYZ coordinates when picked in an XYZ scope.
+    pub point3d: Option<[f64; 3]>,
     /// If a full measurement is available, the two points.
     pub p1: Option<[f64; 2]>,
     pub p2: Option<[f64; 2]>,
+    pub p1_3d: Option<[f64; 3]>,
+    pub p2_3d: Option<[f64; 3]>,
     /// Delta X between P1 and P2 (only valid when both points exist).
     pub delta_x: Option<f64>,
     /// Delta Y between P1 and P2.
     pub delta_y: Option<f64>,
+    /// Delta Z between P1 and P2 for XYZ measurements.
+    pub delta_z: Option<f64>,
     /// Slope (dy/dx) between the two points.
     pub slope: Option<f64>,
     /// Euclidean distance between the two points.
     pub distance: Option<f64>,
+    /// Euclidean 3D distance between the two XYZ points.
+    pub distance3d: Option<f64>,
     /// Name of the measurement.
     pub measurement_name: Option<String>,
     /// Trace that the measurement is snapping to (if any).
@@ -461,6 +469,8 @@ pub struct MarkerMeta {
     pub name: String,
     /// Marker position in plot coordinates (None when cleared/unplaced).
     pub point: Option<[f64; 2]>,
+    /// Full XYZ marker position when placed in an XYZ scope.
+    pub point3d: Option<[f64; 3]>,
     /// Scope the marker was placed on (if any).
     pub scope_id: Option<usize>,
     /// Trace the marker snaps to (if any).

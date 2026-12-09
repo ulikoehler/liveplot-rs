@@ -10,6 +10,7 @@ use crate::data::scene3d::{
 };
 use crate::data::scope::ScopeData;
 use crate::data::traces::{TraceRef, TracesCollection};
+use crate::panels::plot_backend::PlotBackend;
 use eframe::egui;
 use egui::epaint::{Mesh, Vertex, WHITE_UV};
 use std::collections::hash_map::DefaultHasher;
@@ -70,11 +71,14 @@ impl Projector {
         }
     }
 
+    /// Project an already normalized point in the unit cube `[-1,1]³`.
+    /// Axis/grid geometry is authored in this space; data points use
+    /// [`project`](Self::project), which normalizes physical coordinates first.
     #[inline]
-    fn project(&self, p: [f32; 3]) -> Projected {
-        let x = ((p[0] as f64 - self.center[0]) / self.half_extent[0]) as f32;
-        let y = ((p[1] as f64 - self.center[1]) / self.half_extent[1]) as f32;
-        let z = ((p[2] as f64 - self.center[2]) / self.half_extent[2]) as f32;
+    fn project_normalized(&self, p: [f64; 3]) -> Projected {
+        let x = p[0] as f32;
+        let y = p[1] as f32;
+        let z = p[2] as f32;
 
         // Orbit: yaw about Z, then pitch about the rotated screen-horizontal axis.
         let x1 = x * self.yaw_cos - y * self.yaw_sin;
@@ -90,6 +94,232 @@ impl Projector {
             depth: z2,
         }
     }
+
+    #[inline]
+    fn project(&self, p: [f64; 3]) -> Projected {
+        let x = (p[0] - self.center[0]) / self.half_extent[0];
+        let y = (p[1] - self.center[1]) / self.half_extent[1];
+        let z = (p[2] - self.center[2]) / self.half_extent[2];
+        self.project_normalized([x, y, z])
+    }
+
+    /// Inverse-project a screen position onto the normalized z=0 plane
+    /// through the camera center. A screen click has no unique 3D inverse;
+    /// this plane is the fallback when no nearby scene vertex is available.
+    fn unproject_xy_plane(&self, pos: egui::Pos2) -> [f64; 3] {
+        let x1 = (pos.x - self.screen_center.x) / self.scale.max(1e-6);
+        let y2 = -(pos.y - self.screen_center.y) / self.scale.max(1e-6);
+        let cp = if self.pitch_cos.abs() > 0.2 {
+            self.pitch_cos
+        } else {
+            0.2
+        };
+        let y1 = y2 / cp;
+        let x = x1 * self.yaw_cos + y1 * self.yaw_sin;
+        let y = -x1 * self.yaw_sin + y1 * self.yaw_cos;
+        [
+            self.center[0] + f64::from(x) * self.half_extent[0],
+            self.center[1] + f64::from(y) * self.half_extent[1],
+            self.center[2],
+        ]
+    }
+}
+
+/// Plot-backend adapter used by overlay panels while an XYZ scope is drawn.
+///
+/// The ordinary 2D `egui_plot` item methods are intentionally inert here:
+/// threshold/trigger overlays are axis-specific 2D concepts. Measurement and
+/// marker panels use the `*3d` extension methods below.
+struct XyzPlotBackend<'a> {
+    ui: &'a mut egui::Ui,
+    response: &'a egui::Response,
+    projector: &'a Projector,
+    rect: egui::Rect,
+    bounds: egui_plot::PlotBounds,
+}
+
+impl XyzPlotBackend<'_> {
+    #[inline]
+    fn project3d(&self, p: [f64; 3]) -> Projected {
+        self.projector.project(p)
+    }
+
+    #[inline]
+    fn painter(&self) -> egui::Painter {
+        self.ui.painter().with_clip_rect(self.rect)
+    }
+}
+
+impl PlotBackend for XyzPlotBackend<'_> {
+    fn line(&mut self, _item: egui_plot::Line<'static>) {}
+    fn points(&mut self, _item: egui_plot::Points<'static>) {}
+    fn hline(&mut self, _item: egui_plot::HLine) {}
+    fn vline(&mut self, _item: egui_plot::VLine) {}
+    fn text(&mut self, _item: egui_plot::Text) {}
+    fn polygon(&mut self, _item: egui_plot::Polygon<'static>) {}
+    fn image(&mut self, _item: egui_plot::PlotImage) {}
+
+    fn plot_bounds(&self) -> egui_plot::PlotBounds {
+        self.bounds
+    }
+
+    fn ctx(&self) -> &egui::Context {
+        self.ui.ctx()
+    }
+
+    fn response(&self) -> &egui::Response {
+        self.response
+    }
+
+    fn pointer_coordinate(&self) -> Option<egui_plot::PlotPoint> {
+        None
+    }
+
+    fn plot_from_screen(&self, _pos: egui::Pos2) -> egui_plot::PlotPoint {
+        egui_plot::PlotPoint::new(f64::NAN, f64::NAN)
+    }
+
+    fn set_plot_bounds_x(&mut self, _range: std::ops::RangeInclusive<f64>) {}
+    fn set_plot_bounds_y(&mut self, _range: std::ops::RangeInclusive<f64>) {}
+    fn zoom_bounds_around_hovered(&mut self, _zoom_factor: egui::Vec2) {}
+
+    fn transform(&self) -> egui_plot::PlotTransform {
+        egui_plot::PlotTransform::new(self.rect, self.bounds, egui::Vec2b::new(false, false))
+    }
+
+    fn point3d(
+        &mut self,
+        position: [f64; 3],
+        radius: f32,
+        color: egui::Color32,
+        shape: egui_plot::MarkerShape,
+    ) {
+        let p = self.project3d(position);
+        let r = radius.max(2.0);
+        let painter = self.painter();
+        match shape {
+            egui_plot::MarkerShape::Circle => {
+                painter.circle_filled(p.pos, r, color);
+                painter.circle_stroke(p.pos, r + 1.0, egui::Stroke::new(1.0, egui::Color32::BLACK));
+            }
+            egui_plot::MarkerShape::Square => {
+                painter.rect_filled(
+                    egui::Rect::from_center_size(p.pos, egui::vec2(r * 1.7, r * 1.7)),
+                    1.0,
+                    color,
+                );
+            }
+            egui_plot::MarkerShape::Diamond => {
+                painter.add(egui::Shape::convex_polygon(
+                    vec![
+                        p.pos + egui::vec2(0.0, -r * 1.3),
+                        p.pos + egui::vec2(r * 1.3, 0.0),
+                        p.pos + egui::vec2(0.0, r * 1.3),
+                        p.pos + egui::vec2(-r * 1.3, 0.0),
+                    ],
+                    color,
+                    egui::Stroke::NONE,
+                ));
+            }
+            egui_plot::MarkerShape::Cross => {
+                let stroke = egui::Stroke::new(1.7, color);
+                painter.line_segment(
+                    [p.pos + egui::vec2(-r, -r), p.pos + egui::vec2(r, r)],
+                    stroke,
+                );
+                painter.line_segment(
+                    [p.pos + egui::vec2(-r, r), p.pos + egui::vec2(r, -r)],
+                    stroke,
+                );
+            }
+            egui_plot::MarkerShape::Plus => {
+                let stroke = egui::Stroke::new(1.7, color);
+                painter.line_segment(
+                    [p.pos + egui::vec2(-r, 0.0), p.pos + egui::vec2(r, 0.0)],
+                    stroke,
+                );
+                painter.line_segment(
+                    [p.pos + egui::vec2(0.0, -r), p.pos + egui::vec2(0.0, r)],
+                    stroke,
+                );
+            }
+            egui_plot::MarkerShape::Asterisk => {
+                let stroke = egui::Stroke::new(1.5, color);
+                for angle in [
+                    0.0f32,
+                    std::f32::consts::PI / 3.0,
+                    2.0 * std::f32::consts::PI / 3.0,
+                ] {
+                    let d = egui::vec2(angle.cos() * r, angle.sin() * r);
+                    painter.line_segment([p.pos - d, p.pos + d], stroke);
+                }
+            }
+            egui_plot::MarkerShape::Up
+            | egui_plot::MarkerShape::Down
+            | egui_plot::MarkerShape::Left
+            | egui_plot::MarkerShape::Right => {
+                let angle = match shape {
+                    egui_plot::MarkerShape::Up => -std::f32::consts::FRAC_PI_2,
+                    egui_plot::MarkerShape::Down => std::f32::consts::FRAC_PI_2,
+                    egui_plot::MarkerShape::Left => std::f32::consts::PI,
+                    _ => 0.0,
+                };
+                let rot = |x: f32, y: f32| {
+                    egui::vec2(
+                        x * angle.cos() - y * angle.sin(),
+                        x * angle.sin() + y * angle.cos(),
+                    )
+                };
+                painter.add(egui::Shape::convex_polygon(
+                    vec![
+                        p.pos + rot(r * 1.3, 0.0),
+                        p.pos + rot(-r, -r),
+                        p.pos + rot(-r, r),
+                    ],
+                    color,
+                    egui::Stroke::NONE,
+                ));
+            }
+        }
+    }
+
+    fn line3d(&mut self, a: [f64; 3], b: [f64; 3], color: egui::Color32, width: f32) {
+        let pa = self.project3d(a);
+        let pb = self.project3d(b);
+        self.painter()
+            .line_segment([pa.pos, pb.pos], egui::Stroke::new(width.max(1.0), color));
+    }
+
+    fn text3d(
+        &mut self,
+        position: [f64; 3],
+        align: egui::Align2,
+        text: &str,
+        color: egui::Color32,
+    ) {
+        let p = self.project3d(position);
+        self.painter().text(
+            p.pos + egui::vec2(7.0, -7.0),
+            align,
+            text,
+            egui::FontId::proportional(11.5),
+            color,
+        );
+    }
+}
+
+type OverlayDrawer<'a> = dyn FnMut(
+        &mut dyn PlotBackend,
+        &ScopeData,
+        &TracesCollection,
+        &mut Vec<crate::panels::scope_legend::LegendEntryData>,
+    ) + 'a;
+
+/// Result of rendering an XYZ scope. `pause_change` mirrors the pause/resume
+/// propagation contract of the 2D scope interaction code.
+pub struct XyzRenderOutput {
+    pub response: egui::Response,
+    pub pause_change: Option<bool>,
 }
 
 fn hash_axis_source(hasher: &mut DefaultHasher, axis: &Axis3DSource) {
@@ -239,6 +469,94 @@ fn padded_bounds(bounds: Option<([f64; 3], [f64; 3])>) -> ([f64; 3], [f64; 3]) {
     (min, max)
 }
 
+#[inline]
+fn smooth_range(prev: (f64, f64), target: (f64, f64), dt: f32) -> (f64, f64) {
+    if !target.0.is_finite() || !target.1.is_finite() {
+        return prev;
+    }
+    let target = if target.1 <= target.0 {
+        let c = target.0;
+        let pad = if c.abs() > 1.0 { c.abs() * 0.05 } else { 0.5 };
+        (c - pad, c + pad)
+    } else {
+        target
+    };
+    if !prev.0.is_finite() || !prev.1.is_finite() || prev.1 <= prev.0 {
+        return target;
+    }
+    let pc = (prev.0 + prev.1) * 0.5;
+    let ph = (prev.1 - prev.0) * 0.5;
+    let tc = (target.0 + target.1) * 0.5;
+    let th = (target.1 - target.0) * 0.5;
+    if th <= 1e-12 {
+        return target;
+    }
+
+    // Center follows quickly enough for rolling time surfaces. Growing the
+    // half-span is fast so new extrema are not clipped visually; shrinking is
+    // deliberately slow because per-chunk extrema jitter is the dominant
+    // source of autofit flicker in streamed XYZ plots.
+    let center_alpha = 1.0 - (-6.0 * dt).exp();
+    let half_alpha = if th > ph {
+        1.0 - (-12.0 * dt).exp()
+    } else {
+        1.0 - (-1.6 * dt).exp()
+    };
+    let mut c = pc + (tc - pc) * center_alpha as f64;
+    let mut h = ph + (th - ph) * half_alpha as f64;
+
+    // Small deadbands avoid endless sub-pixel normalization drift.
+    if (tc - c).abs() < th * 0.0008 {
+        c = tc;
+    }
+    if (th - h).abs() < th * 0.0008 {
+        h = th;
+    }
+    (c - h, c + h)
+}
+
+fn stabilized_xyz_bounds(
+    data: &mut ScopeData,
+    target: Option<([f64; 3], [f64; 3])>,
+    dt: f32,
+) -> Option<([f64; 3], [f64; 3])> {
+    let target = target?;
+    let previous = data.xyz_stable_bounds.unwrap_or(target);
+    let mut out = target;
+    for axis in 0..3 {
+        let axis_settings = match axis {
+            0 => &data.x_axis,
+            1 => &data.y_axis,
+            _ => &data.z_axis,
+        };
+        let range = if axis_settings.auto_fit {
+            smooth_range(
+                (previous.0[axis], previous.1[axis]),
+                (target.0[axis], target.1[axis]),
+                dt,
+            )
+        } else {
+            (target.0[axis], target.1[axis])
+        };
+        out.0[axis] = range.0;
+        out.1[axis] = range.1;
+    }
+    data.xyz_stable_bounds = Some(out);
+    Some(out)
+}
+
+fn stabilized_color_bounds(
+    data: &mut ScopeData,
+    target: Option<(f64, f64)>,
+    dt: f32,
+) -> Option<(f64, f64)> {
+    let target = target?;
+    let previous = data.xyz_stable_color_bounds.unwrap_or(target);
+    let out = smooth_range(previous, target, dt);
+    data.xyz_stable_color_bounds = Some(out);
+    Some(out)
+}
+
 fn mesh_index_topology(rows: usize, cols: usize) -> Vec<u32> {
     let mut indices = Vec::with_capacity((rows - 1) * (cols - 1) * 6);
     for r in 0..rows - 1 {
@@ -289,8 +607,8 @@ fn push_line_segment(
 #[allow(clippy::too_many_arguments)]
 fn append_projected_polyline(
     mesh: &mut Mesh,
-    positions: &[[f32; 3]],
-    color_values: &[f32],
+    positions: &[[f64; 3]],
+    color_values: &[f64],
     projector: &Projector,
     color_axis: &crate::data::scene3d::ColorAxisSettings,
     fixed_color: egui::Color32,
@@ -314,7 +632,7 @@ fn append_projected_polyline(
         let color = if scalar_colors {
             color_values
                 .get(i)
-                .and_then(|v| normalize_color_value(*v as f64, color_axis))
+                .and_then(|v| normalize_color_value(*v, color_axis))
                 .map(|x| sample_colormap(color_axis.colormap, x))
                 .unwrap_or(fixed_color)
         } else {
@@ -339,7 +657,7 @@ fn surface_mesh(
         if p.iter().all(|v| v.is_finite()) {
             let pr = projector.project(p);
             projected.push(Some(pr));
-            let scalar = surface.color_values.get(i).copied().unwrap_or(f32::NAN) as f64;
+            let scalar = surface.color_values.get(i).copied().unwrap_or(f64::NAN);
             let color = normalize_color_value(scalar, color_axis)
                 .map(|x| sample_colormap(color_axis.colormap, x))
                 .unwrap_or(egui::Color32::from_rgb(100, 140, 190));
@@ -382,9 +700,10 @@ fn draw_axes(
     projector: &Projector,
     font: egui::FontId,
     text_color: egui::Color32,
+    show_grid: bool,
 ) {
     let corners = [
-        [-1.0f32, -1.0, -1.0],
+        [-1.0f64, -1.0, -1.0],
         [1.0, -1.0, -1.0],
         [1.0, 1.0, -1.0],
         [-1.0, 1.0, -1.0],
@@ -407,36 +726,75 @@ fn draw_axes(
         (2, 6),
         (3, 7),
     ];
-    let projected: Vec<_> = corners.map(|p| projector.project(p)).to_vec();
-    let grid_color = egui::Color32::from_gray(70);
+    let projected: Vec<_> = corners.map(|p| projector.project_normalized(p)).to_vec();
+    let edge_color = egui::Color32::from_gray(95);
     for (a, b) in edges {
         painter.line_segment(
             [projected[a].pos, projected[b].pos],
-            egui::Stroke::new(1.0, grid_color),
+            egui::Stroke::new(1.15, edge_color),
         );
+    }
+
+    // Faint lattice on the bounding-box faces. Drawing all six faces keeps
+    // the grid useful while orbiting; because this renderer is orthographic
+    // and has no depth buffer, the low alpha avoids overpowering the data.
+    if show_grid {
+        const DIVISIONS: usize = 4;
+        let grid_color = egui::Color32::from_rgba_unmultiplied(130, 130, 130, 34);
+        for fixed_axis in 0..3 {
+            let a_axis = (fixed_axis + 1) % 3;
+            let b_axis = (fixed_axis + 2) % 3;
+            for fixed_sign in [-1.0f64, 1.0] {
+                for i in 1..DIVISIONS {
+                    let v = -1.0 + 2.0 * i as f64 / DIVISIONS as f64;
+                    for family in 0..2 {
+                        let mut p0 = [0.0f64; 3];
+                        let mut p1 = [0.0f64; 3];
+                        p0[fixed_axis] = fixed_sign;
+                        p1[fixed_axis] = fixed_sign;
+                        if family == 0 {
+                            // Constant a-coordinate, sweep across b.
+                            p0[a_axis] = v;
+                            p1[a_axis] = v;
+                            p0[b_axis] = -1.0;
+                            p1[b_axis] = 1.0;
+                        } else {
+                            // Constant b-coordinate, sweep across a.
+                            p0[b_axis] = v;
+                            p1[b_axis] = v;
+                            p0[a_axis] = -1.0;
+                            p1[a_axis] = 1.0;
+                        }
+                        let q0 = projector.project_normalized(p0);
+                        let q1 = projector.project_normalized(p1);
+                        painter.line_segment([q0.pos, q1.pos], egui::Stroke::new(0.7, grid_color));
+                    }
+                }
+            }
+        }
     }
 
     // Colored canonical axis directions through the cube center.
     let axes = [
         (
-            [1.0f32, 0.0, 0.0],
+            [1.0f64, 0.0, 0.0],
             egui::Color32::from_rgb(230, 80, 80),
             "X",
         ),
         (
-            [0.0f32, 1.0, 0.0],
+            [0.0f64, 1.0, 0.0],
             egui::Color32::from_rgb(90, 210, 100),
             "Y",
         ),
         (
-            [0.0f32, 0.0, 1.0],
+            [0.0f64, 0.0, 1.0],
             egui::Color32::from_rgb(90, 145, 240),
             "Z",
         ),
     ];
     for (dir, color, label) in axes {
-        let a = projector.project([-dir[0], -dir[1], -dir[2]]);
-        let b = projector.project(dir);
+        let a = projector.project_normalized([-dir[0], -dir[1], -dir[2]]);
+        let b = projector.project_normalized(dir);
         painter.line_segment([a.pos, b.pos], egui::Stroke::new(1.7, color));
         painter.text(
             b.pos + egui::vec2(5.0, -5.0),
@@ -447,6 +805,139 @@ fn draw_axes(
         );
     }
     let _ = text_color;
+}
+
+fn nearest_scene_point(
+    scene: &Scene3D,
+    projector: &Projector,
+    screen_pos: egui::Pos2,
+    max_radius_px: f32,
+) -> Option<[f64; 3]> {
+    let mut best = None;
+    let mut best_d2 = max_radius_px * max_radius_px;
+    let mut visit = |p: [f64; 3]| {
+        if !p.iter().all(|v| v.is_finite()) {
+            return;
+        }
+        let q = projector.project(p);
+        let d = q.pos - screen_pos;
+        let d2 = d.x * d.x + d.y * d.y;
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best = Some(p);
+        }
+    };
+    for line in &scene.lines {
+        for &p in &line.positions {
+            visit(p);
+        }
+    }
+    for surface in &scene.surfaces {
+        for &p in &surface.positions {
+            visit(p);
+        }
+    }
+    best
+}
+
+fn emit_xyz_click(
+    event_ctrl: Option<&crate::events::EventController>,
+    data: &ScopeData,
+    screen_pos: egui::Pos2,
+    paused_kind: Option<crate::events::EventKind>,
+) {
+    let Some(ctrl) = event_ctrl else {
+        return;
+    };
+    let mut kinds = crate::events::EventKind::CLICK;
+    if let Some(kind) = paused_kind {
+        kinds |= kind;
+    }
+    let mut evt = crate::events::PlotEvent::new(kinds);
+    evt.click = Some(crate::events::ClickMeta {
+        screen_pos: Some(crate::events::ScreenPos {
+            x: screen_pos.x,
+            y: screen_pos.y,
+        }),
+        plot_pos: data
+            .clicked_point
+            .map(|p| crate::events::PlotPos { x: p[0], y: p[1] }),
+        trace: None,
+        scope_id: Some(data.id),
+    });
+    if paused_kind.is_some() {
+        evt.pause = Some(crate::events::PauseMeta {
+            scope_id: Some(data.id),
+        });
+    }
+    ctrl.emit_filtered(evt);
+}
+
+/// Apply 2D-compatible click semantics to the XYZ renderer. Geometry picking
+/// uses the nearest projected scene vertex within a small screen-space radius;
+/// otherwise the central XY plane is used as a well-defined inverse-projection
+/// fallback. Returns a pause propagation request when pausing was caused by an
+/// armed measurement/marker click.
+fn handle_xyz_click(
+    response: &egui::Response,
+    data: &mut ScopeData,
+    traces: &mut TracesCollection,
+    event_ctrl: Option<&crate::events::EventController>,
+    picked_point: Option<[f64; 3]>,
+) -> Option<bool> {
+    if response.double_clicked() {
+        return None;
+    }
+    if !response.clicked() {
+        return None;
+    }
+    let screen_pos = response.interact_pointer_pos()?;
+
+    let capture = |data: &mut ScopeData| {
+        if let Some(p) = picked_point {
+            data.clicked_point = Some([p[0], p[1]]);
+            data.clicked_point3d = Some(p);
+            data.clicked_screen_pos = Some([screen_pos.x, screen_pos.y]);
+        }
+    };
+
+    if data.measurement_active {
+        let was_paused = data.paused;
+        if !was_paused {
+            data.paused = true;
+            traces.take_snapshot();
+        }
+        capture(data);
+        emit_xyz_click(
+            event_ctrl,
+            data,
+            screen_pos,
+            (!was_paused).then_some(crate::events::EventKind::PAUSE),
+        );
+        return (!was_paused).then_some(true);
+    }
+
+    if data.pause_on_click {
+        let now_paused = !data.paused;
+        data.paused = now_paused;
+        if now_paused {
+            traces.take_snapshot();
+        }
+        capture(data);
+        emit_xyz_click(
+            event_ctrl,
+            data,
+            screen_pos,
+            Some(if now_paused {
+                crate::events::EventKind::PAUSE
+            } else {
+                crate::events::EventKind::RESUME
+            }),
+        );
+    } else {
+        emit_xyz_click(event_ctrl, data, screen_pos, None);
+    }
+    None
 }
 
 fn draw_colorbar(
@@ -504,8 +995,10 @@ fn draw_colorbar(
 pub fn render_xyz_scope(
     ui: &mut egui::Ui,
     data: &mut ScopeData,
-    traces: &TracesCollection,
-) -> egui::Response {
+    traces: &mut TracesCollection,
+    draw_overlays: &mut OverlayDrawer<'_>,
+    event_ctrl: Option<&crate::events::EventController>,
+) -> XyzRenderOutput {
     let desired = egui::vec2(
         ui.available_width().max(100.0),
         ui.available_height().max(180.0),
@@ -514,6 +1007,9 @@ pub fn render_xyz_scope(
     data.last_plot_screen_rect = Some([rect.left(), rect.top(), rect.right(), rect.bottom()]);
     data.last_axes_screen_rect = data.last_plot_screen_rect;
     data.rendered_this_frame = true;
+    data.clicked_point = None;
+    data.clicked_point3d = None;
+    data.clicked_screen_pos = None;
 
     // Orbit/zoom interaction. Camera motion deliberately does not invalidate
     // the scene cache; only data or structural definitions do.
@@ -527,7 +1023,7 @@ pub fn render_xyz_scope(
         data.camera3d.zoom = (data.camera3d.zoom * (1.0 + scroll * 0.001)).clamp(0.05, 40.0);
     }
     if response.double_clicked() {
-        data.camera3d = Default::default();
+        data.fit_xyz_view();
     }
 
     let revision = scene_revision(data, traces);
@@ -562,15 +1058,20 @@ pub fn render_xyz_scope(
         let scene = build_scene(bindings, &data.surfaces3d, traces, data.paused);
         data.scene3d_cache = Some((revision, scene));
     }
-    let scene: &Scene3D = &data.scene3d_cache.as_ref().unwrap().1;
+    let dt = ui.ctx().input(|i| i.stable_dt).clamp(1.0 / 240.0, 0.25);
+    let (scene_bounds_target, scene_color_target) = {
+        let scene: &Scene3D = &data.scene3d_cache.as_ref().unwrap().1;
+        (scene.bounds, scene.color_bounds)
+    };
+    let stable_bounds = stabilized_xyz_bounds(data, scene_bounds_target, dt);
 
     // Mirror auto-fitted scene bounds back into the axis settings. Besides
     // making the numeric controls meaningful, this lets users disable auto-fit
     // and immediately edit from the current range instead of the 0..1 default.
-    if let Some(scene_bounds) = scene.bounds {
+    if let Some(stable) = stable_bounds {
         for axis_index in 0..3 {
-            let lo = scene_bounds.0[axis_index];
-            let hi = scene_bounds.1[axis_index];
+            let lo = stable.0[axis_index];
+            let hi = stable.1[axis_index];
             if lo.is_finite() && hi.is_finite() && hi > lo {
                 let axis = match axis_index {
                     0 => &mut data.x_axis,
@@ -585,7 +1086,7 @@ pub fn render_xyz_scope(
     }
 
     if data.color_axis.auto_fit {
-        if let Some((mut lo, mut hi)) = scene.color_bounds {
+        if let Some((mut lo, mut hi)) = stabilized_color_bounds(data, scene_color_target, dt) {
             if (hi - lo).abs() <= 1e-12 {
                 let pad = if lo.abs() > 1.0 { lo.abs() * 0.05 } else { 0.5 };
                 lo -= pad;
@@ -597,6 +1098,7 @@ pub fn render_xyz_scope(
         }
     }
 
+    let scene: &Scene3D = &data.scene3d_cache.as_ref().unwrap().1;
     let painter = ui.painter().with_clip_rect(rect);
     let bg = ui.visuals().extreme_bg_color;
     painter.rect_filled(rect, 4.0, bg);
@@ -618,12 +1120,18 @@ pub fn render_xyz_scope(
             egui::FontId::proportional(13.0),
             text_color,
         );
-        return response;
+        return XyzRenderOutput {
+            response,
+            pause_change: None,
+        };
     }
 
-    let mut bounds = padded_bounds(scene.bounds);
+    let mut raw_bounds = scene_bounds_target.unwrap_or(([-1.0; 3], [1.0; 3]));
+    if let Some(stable) = stable_bounds {
+        raw_bounds = stable;
+    }
     // Manual axis bounds are honored when auto-fit is disabled. Camera zoom
-    // remains independent of this data-space clipping/normalization choice.
+    // remains independent of this data-space normalization choice.
     for (i, axis_settings) in [&data.x_axis, &data.y_axis, &data.z_axis]
         .iter()
         .enumerate()
@@ -633,10 +1141,11 @@ pub fn render_xyz_scope(
             && axis_settings.bounds.1.is_finite()
             && axis_settings.bounds.1 > axis_settings.bounds.0
         {
-            bounds.0[i] = axis_settings.bounds.0;
-            bounds.1[i] = axis_settings.bounds.1;
+            raw_bounds.0[i] = axis_settings.bounds.0;
+            raw_bounds.1[i] = axis_settings.bounds.1;
         }
     }
+    let bounds = padded_bounds(Some(raw_bounds));
     let projector = Projector::new(
         bounds,
         data.camera3d.center,
@@ -646,13 +1155,36 @@ pub fn render_xyz_scope(
         data.camera3d.pitch,
     );
 
-    draw_axes(&painter, &projector, font.clone(), text_color);
+    let click_pick = if response.clicked() {
+        response.interact_pointer_pos().map(|pos| {
+            nearest_scene_point(scene, &projector, pos, 28.0)
+                .unwrap_or_else(|| projector.unproject_xy_plane(pos))
+        })
+    } else {
+        None
+    };
+
+    draw_axes(
+        &painter,
+        &projector,
+        font.clone(),
+        text_color,
+        data.show_grid,
+    );
 
     // Numeric axis ranges. The cube itself is normalized per-axis, so these
     // labels are the only place where physical units/scales are shown.
+    let x_range = (bounds.1[0] - bounds.0[0]).abs();
+    let y_range = (bounds.1[1] - bounds.0[1]).abs();
+    let z_range = (bounds.1[2] - bounds.0[2]).abs();
     let range_text = format!(
-        "X [{:.3}, {:.3}]   Y [{:.3}, {:.3}]   Z [{:.3}, {:.3}]",
-        bounds.0[0], bounds.1[0], bounds.0[1], bounds.1[1], bounds.0[2], bounds.1[2]
+        "X [{}, {}]   Y [{}, {}]   Z [{}, {}]",
+        data.x_axis.format_value(bounds.0[0], Some(x_range)),
+        data.x_axis.format_value(bounds.1[0], Some(x_range)),
+        data.y_axis.format_value(bounds.0[1], Some(y_range)),
+        data.y_axis.format_value(bounds.1[1], Some(y_range)),
+        data.z_axis.format_value(bounds.0[2], Some(z_range)),
+        data.z_axis.format_value(bounds.1[2], Some(z_range)),
     );
     painter.text(
         egui::pos2(rect.right() - 8.0, rect.top() + 8.0),
@@ -731,6 +1263,24 @@ pub fn render_xyz_scope(
         }
     }
 
+    // Panel overlays. Measurement/marker panels use the PlotBackend `*3d`
+    // extension points; unrelated 2D overlay items are deliberately inert in
+    // this backend because they have no well-defined 3D meaning.
+    let mut overlay_entries = Vec::new();
+    {
+        let mut backend = XyzPlotBackend {
+            ui,
+            response: &response,
+            projector: &projector,
+            rect,
+            bounds: egui_plot::PlotBounds::from_min_max(
+                [raw_bounds.0[0], raw_bounds.0[1]],
+                [raw_bounds.1[0], raw_bounds.1[1]],
+            ),
+        };
+        draw_overlays(&mut backend, data, traces, &mut overlay_entries);
+    }
+
     // Compact legend. Kept CPU-cheap: no hit testing and no scrolling in the
     // 3D MVP; the full traces sidebar remains the primary control surface.
     if data.show_legend && !data.force_hide_legend {
@@ -760,6 +1310,18 @@ pub fn render_xyz_scope(
             );
             y += 16.0;
         }
+        for entry in overlay_entries.iter().take(8) {
+            let pos = egui::pos2(rect.left() + 10.0, y + 5.0);
+            painter.circle_filled(pos, 3.0, entry.color);
+            painter.text(
+                pos + egui::vec2(8.0, 0.0),
+                egui::Align2::LEFT_CENTER,
+                &entry.label,
+                font.clone(),
+                text_color,
+            );
+            y += 16.0;
+        }
     }
 
     if data.color_axis.enabled && scene.color_bounds.is_some() {
@@ -777,7 +1339,15 @@ pub fn render_xyz_scope(
         );
     }
 
-    response
+    data.last_plot_bounds = Some((
+        [raw_bounds.0[0], raw_bounds.1[0]],
+        [raw_bounds.0[1], raw_bounds.1[1]],
+    ));
+    let pause_change = handle_xyz_click(&response, data, traces, event_ctrl, click_pick);
+    XyzRenderOutput {
+        response,
+        pause_change,
+    }
 }
 
 #[cfg(test)]
@@ -800,11 +1370,28 @@ mod tests {
     }
 
     #[test]
+    fn normalized_cube_matches_data_bounds_away_from_origin() {
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(200.0, 100.0));
+        let projector = Projector::new(
+            ([10.0, 100.0, -5.0], [20.0, 200.0, 5.0]),
+            None,
+            rect,
+            1.0,
+            -0.7,
+            0.5,
+        );
+        let data_corner = projector.project([10.0, 100.0, -5.0]);
+        let cube_corner = projector.project_normalized([-1.0, -1.0, -1.0]);
+        assert!((data_corner.pos.x - cube_corner.pos.x).abs() < 1e-4);
+        assert!((data_corner.pos.y - cube_corner.pos.y).abs() < 1e-4);
+    }
+
+    #[test]
     fn strided_polyline_mesh_preserves_endpoint() {
         let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(200.0, 100.0));
         let projector = Projector::new(([-1.0; 3], [1.0; 3]), None, rect, 1.0, -0.7, 0.5);
-        let positions: Vec<[f32; 3]> = (0..1_000)
-            .map(|i| [i as f32 / 999.0 * 2.0 - 1.0, 0.0, 0.0])
+        let positions: Vec<[f64; 3]> = (0..1_000)
+            .map(|i| [i as f64 / 999.0 * 2.0 - 1.0, 0.0, 0.0])
             .collect();
         let mut mesh = Mesh::default();
         append_projected_polyline(
@@ -827,9 +1414,9 @@ mod tests {
         let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 700.0));
         let projector = Projector::new(([-1.0; 3], [1.0; 3]), None, rect, 1.0, -0.7, 0.5);
         let color_axis = crate::data::scene3d::ColorAxisSettings::default();
-        let positions: Vec<[f32; 3]> = (0..1_000)
+        let positions: Vec<[f64; 3]> = (0..1_000)
             .map(|i| {
-                let t = i as f32 / 999.0;
+                let t = i as f64 / 999.0;
                 [t * 2.0 - 1.0, (t * 20.0).sin(), (t * 20.0).cos()]
             })
             .collect();
@@ -859,5 +1446,55 @@ mod tests {
             elapsed.as_secs_f64() < 2.0,
             "50×1kHz mesh tessellation too slow: {elapsed:?}"
         );
+    }
+    #[test]
+    fn inverse_xy_plane_roundtrips_center_point() {
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(300.0, 200.0));
+        let projector = Projector::new(([-2.0; 3], [4.0; 3]), None, rect, 1.2, -0.7, 0.5);
+        let center = [1.0, 1.0, 1.0];
+        let projected = projector.project([1.0, 1.0, 1.0]);
+        let unprojected = projector.unproject_xy_plane(projected.pos);
+        assert!((unprojected[0] - center[0]).abs() < 1e-9);
+        assert!((unprojected[1] - center[1]).abs() < 1e-9);
+        assert!((unprojected[2] - center[2]).abs() < 1e-9);
+    }
+
+    #[test]
+    fn smooth_range_expands_fast_and_shrinks_slowly() {
+        let initial = (0.0, 1.0);
+        let expanded = smooth_range(initial, (-1.0, 2.0), 1.0 / 60.0);
+        assert!(
+            expanded.0 < -0.05,
+            "expansion should respond quickly: {expanded:?}"
+        );
+        assert!(expanded.1 > 1.05);
+
+        let shrunk = smooth_range((-1.0, 2.0), (0.0, 1.0), 1.0 / 60.0);
+        assert!(
+            shrunk.0 < -0.95,
+            "shrink should be heavily damped: {shrunk:?}"
+        );
+        assert!(shrunk.1 > 1.95);
+    }
+
+    #[test]
+    fn nearest_scene_point_picks_projected_line_vertex() {
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(300.0, 200.0));
+        let projector = Projector::new(([-1.0; 3], [1.0; 3]), None, rect, 1.0, -0.7, 0.5);
+        let target = [0.25f64, -0.5, 0.75];
+        let scene = Scene3D {
+            lines: vec![crate::data::scene3d::LineInstance3D {
+                label: "line".to_string(),
+                positions: vec![[-1.0, 0.0, 0.0], target, [1.0, 0.0, 0.0]],
+                color_values: Vec::new(),
+                look: Default::default(),
+            }],
+            ..Default::default()
+        };
+        let screen = projector.project(target).pos;
+        let picked = nearest_scene_point(&scene, &projector, screen, 5.0).unwrap();
+        assert!((picked[0] - target[0]).abs() < 1e-9);
+        assert!((picked[1] - target[1]).abs() < 1e-9);
+        assert!((picked[2] - target[2]).abs() < 1e-9);
     }
 }

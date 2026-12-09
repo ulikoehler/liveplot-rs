@@ -52,6 +52,31 @@ pub trait PlotBackend {
     fn set_plot_bounds_y(&mut self, range: RangeInclusive<f64>);
     fn zoom_bounds_around_hovered(&mut self, zoom_factor: egui::Vec2);
     fn transform(&self) -> PlotTransform;
+
+    /// Draw a point in XYZ data coordinates. Backends for ordinary 2D plots
+    /// intentionally ignore these calls; the XYZ painter backend implements
+    /// them for measurements and markers.
+    fn point3d(
+        &mut self,
+        _position: [f64; 3],
+        _radius: f32,
+        _color: egui::Color32,
+        _shape: egui_plot::MarkerShape,
+    ) {
+    }
+
+    /// Draw a line segment in XYZ data coordinates.
+    fn line3d(&mut self, _a: [f64; 3], _b: [f64; 3], _color: egui::Color32, _width: f32) {}
+
+    /// Draw a text label anchored at an XYZ data coordinate.
+    fn text3d(
+        &mut self,
+        _position: [f64; 3],
+        _align: egui::Align2,
+        _text: &str,
+        _color: egui::Color32,
+    ) {
+    }
 }
 
 /// Adapter over the real `egui_plot` path.

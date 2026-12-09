@@ -17,6 +17,9 @@ pub struct Marker {
     /// The marker position in plot coordinates (log-transformed like
     /// measurement points), or `None` when not placed yet.
     pub point: Option<[f64; 2]>,
+    /// Full XYZ coordinates when placed in an XYZ scope. `point` still
+    /// contains the x/y projection for legacy consumers.
+    pub point3d: Option<[f64; 3]>,
     /// Display color.
     pub color: Color32,
     /// Whether the marker is drawn at all.
@@ -43,6 +46,7 @@ impl Marker {
         Self {
             name: name.to_string(),
             point: None,
+            point3d: None,
             color: crate::data::trace_look::TraceLook::alloc_color(index),
             visible: true,
             show_point: true,
@@ -57,6 +61,7 @@ impl Marker {
     /// Clear the marker position (keeps name/color/style).
     pub fn clear(&mut self) {
         self.point = None;
+        self.point3d = None;
         self.scope_id = None;
     }
 

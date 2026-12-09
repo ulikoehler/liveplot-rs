@@ -3,12 +3,12 @@ use crate::data::data::LivePlotData;
 use crate::data::marker::Marker;
 use crate::data::measurement::Measurement;
 use crate::data::scope::{AxisSettings, ScopeData};
-use egui::{Align2, Color32};
 use crate::icons::{
     ICON_ADD, ICON_BORDER_VERTICAL, ICON_CIRCLE, ICON_CLOSE, ICON_DELETE_SWEEP, ICON_DIAMOND,
     ICON_EMERGENCY, ICON_FIBER_MANUAL_RECORD, ICON_MY_LOCATION, ICON_REMOVE, ICON_SQUARE,
     ICON_STRAIGHTEN, ICON_VISIBILITY, ICON_VISIBILITY_OFF,
 };
+use egui::{Align2, Color32};
 use egui_plot::{HLine, Line, MarkerShape, PlotPoint, Points, Text, VLine};
 
 pub struct MeasurementPanel {
@@ -17,6 +17,7 @@ pub struct MeasurementPanel {
     selected_measurement: Option<usize>,
     selected_point_index: Option<usize>,
     last_clicked_point: Option<[f64; 2]>,
+    last_clicked_point3d: Option<[f64; 3]>,
     hovered_measurement: Option<usize>,
     markers: Vec<Marker>,
     selected_marker: Option<usize>,
@@ -35,6 +36,7 @@ impl Default for MeasurementPanel {
             selected_measurement: None,
             selected_point_index: None,
             last_clicked_point: None,
+            last_clicked_point3d: None,
             hovered_measurement: None,
             markers: Vec::new(),
             selected_marker: None,
@@ -138,6 +140,201 @@ impl MeasurementPanel {
         }
     }
 
+    fn format_axis_delta(axis: &AxisSettings, value: f64, range: f64) -> String {
+        match axis.axis_type {
+            crate::data::scope::AxisType::Time(_) => {
+                let (unit, scale, decimals) = Self::choose_time_unit_and_scale(value);
+                let scaled = value * scale;
+                if decimals == 0 {
+                    format!("{} {}", scaled.round() as i128, unit)
+                } else {
+                    format!("{:.*} {}", decimals, scaled, unit)
+                }
+            }
+            _ => axis.format_value(value, Some(range)),
+        }
+    }
+
+    fn xyz_point(
+        point3d: Option<[f64; 3]>,
+        point2d: Option<[f64; 2]>,
+        z_fallback: f64,
+    ) -> Option<[f64; 3]> {
+        point3d.or(point2d.map(|p| [p[0], p[1], z_fallback]))
+    }
+
+    /// Draw measurement and marker overlays in an XYZ scope through the 3D
+    /// backend extension points. Values are raw XYZ data coordinates; unlike
+    /// screen-space 2D inverse projection, clicks in the XYZ renderer are
+    /// already snapped to scene geometry or the central XY plane.
+    fn draw_xyz_overlays(
+        &self,
+        plot_ui: &mut dyn crate::panels::plot_backend::PlotBackend,
+        scope: &ScopeData,
+    ) {
+        let z_fallback = (scope.z_axis.bounds.0 + scope.z_axis.bounds.1) * 0.5;
+        let x_range = (scope.x_axis.bounds.1 - scope.x_axis.bounds.0).abs();
+        let y_range = (scope.y_axis.bounds.1 - scope.y_axis.bounds.0).abs();
+        let z_range = (scope.z_axis.bounds.1 - scope.z_axis.bounds.0).abs();
+        let fmt =
+            |axis: &AxisSettings, value: f64, range: f64| axis.format_value(value, Some(range));
+        let fmt_delta = |axis: &AxisSettings, value: f64, range: f64| {
+            Self::format_axis_delta(axis, value, range)
+        };
+        let fmt_xyz = |p: [f64; 3]| {
+            format!(
+                "x = {}
+y = {}
+z = {}",
+                fmt(&scope.x_axis, p[0], x_range),
+                fmt(&scope.y_axis, p[1], y_range),
+                fmt(&scope.z_axis, p[2], z_range)
+            )
+        };
+
+        for (mi, measurement) in self.measurements.iter().enumerate() {
+            if scope.legend_hidden_items.contains(
+                &crate::panels::scope_legend::measurement_item_id(&measurement.name),
+            ) {
+                continue;
+            }
+            let dimmed = matches!(self.hovered_measurement, Some(h) if h != mi);
+            let dim = |c: Color32| {
+                if dimmed {
+                    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 60)
+                } else {
+                    c
+                }
+            };
+            let (p1_2d, p2_2d) = measurement.get_points();
+            let (p1_3d, p2_3d) = measurement.get_points3d();
+            let p1 = Self::xyz_point(p1_3d, p1_2d, z_fallback);
+            let p2 = Self::xyz_point(p2_3d, p2_2d, z_fallback);
+
+            if let Some(p) = p1 {
+                let c = dim(Color32::YELLOW);
+                plot_ui.point3d(p, 5.0, c, MarkerShape::Circle);
+                plot_ui.text3d(
+                    p,
+                    Align2::LEFT_BOTTOM,
+                    &format!(
+                        "P1
+{}",
+                        fmt_xyz(p)
+                    ),
+                    c,
+                );
+            }
+            if let Some(p) = p2 {
+                let c = dim(Color32::LIGHT_BLUE);
+                plot_ui.point3d(p, 5.0, c, MarkerShape::Circle);
+                plot_ui.text3d(
+                    p,
+                    Align2::LEFT_TOP,
+                    &format!(
+                        "P2
+{}",
+                        fmt_xyz(p)
+                    ),
+                    c,
+                );
+            }
+            if let (Some(a), Some(b)) = (p1, p2) {
+                let c = dim(Color32::LIGHT_GREEN);
+                plot_ui.line3d(a, b, c, 1.8);
+                let mid = [
+                    (a[0] + b[0]) * 0.5,
+                    (a[1] + b[1]) * 0.5,
+                    (a[2] + b[2]) * 0.5,
+                ];
+                let dx = b[0] - a[0];
+                let dy = b[1] - a[1];
+                let dz = b[2] - a[2];
+                let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                let txt = format!(
+                    "{}
+Δx = {}
+Δy = {}
+Δz = {}
+|Δ| = {}",
+                    measurement.name,
+                    fmt_delta(&scope.x_axis, dx, x_range),
+                    fmt_delta(&scope.y_axis, dy, y_range),
+                    fmt_delta(&scope.z_axis, dz, z_range),
+                    fmt_delta(&scope.z_axis, dist, z_range),
+                );
+                plot_ui.text3d(mid, Align2::LEFT_CENTER, &txt, c);
+            }
+        }
+
+        for (ki, marker) in self.markers.iter().enumerate() {
+            if !marker.visible
+                || scope
+                    .legend_hidden_items
+                    .contains(&crate::panels::scope_legend::marker_item_id(&marker.name))
+            {
+                continue;
+            }
+            let Some(p) = Self::xyz_point(marker.point3d, marker.point, z_fallback) else {
+                continue;
+            };
+            let dimmed = matches!(self.hovered_marker, Some(h) if h != ki);
+            let c = if dimmed {
+                Color32::from_rgba_unmultiplied(
+                    marker.color.r(),
+                    marker.color.g(),
+                    marker.color.b(),
+                    60,
+                )
+            } else {
+                marker.color
+            };
+            if marker.show_point {
+                plot_ui.point3d(p, 5.0, c, marker.shape);
+            }
+            if marker.show_vline {
+                // In XYZ scopes the vertical guide is the Z projection down
+                // to the lower bounding plane.
+                plot_ui.line3d(
+                    [p[0], p[1], scope.z_axis.bounds.0],
+                    p,
+                    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 110),
+                    1.0,
+                );
+            }
+            if marker.show_hline {
+                // Horizontal guide in the XY plane at the marker height. The
+                // short cross makes the point easier to locate without drawing
+                // an intrusive infinite plane.
+                let x_span = (x_range * 0.03).max(1e-9);
+                let y_span = (y_range * 0.03).max(1e-9);
+                plot_ui.line3d(
+                    [p[0] - x_span, p[1], p[2]],
+                    [p[0] + x_span, p[1], p[2]],
+                    c,
+                    1.0,
+                );
+                plot_ui.line3d(
+                    [p[0], p[1] - y_span, p[2]],
+                    [p[0], p[1] + y_span, p[2]],
+                    c,
+                    1.0,
+                );
+            }
+            plot_ui.text3d(
+                p,
+                Align2::LEFT_BOTTOM,
+                &format!(
+                    "{}
+{}",
+                    marker.name,
+                    fmt_xyz(p)
+                ),
+                c,
+            );
+        }
+    }
+
     /// Emit a marker event via the event controller (if attached).
     fn emit_marker_event(
         ctrl: &Option<crate::events::EventController>,
@@ -149,6 +346,7 @@ impl MeasurementPanel {
             evt.marker = Some(crate::events::MarkerMeta {
                 name: marker.name.clone(),
                 point: marker.point,
+                point3d: marker.point3d,
                 scope_id: marker.scope_id,
                 trace: marker.catch_trace.clone(),
                 color_rgba: Some([
@@ -184,6 +382,7 @@ impl Panel for MeasurementPanel {
         self.selected_measurement = None;
         self.selected_point_index = None;
         self.last_clicked_point = None;
+        self.last_clicked_point3d = None;
         self.hovered_measurement = None;
         self.selected_marker = None;
         self.hovered_marker = None;
@@ -390,7 +589,12 @@ impl Panel for MeasurementPanel {
         for scope in data.scope_data.iter_mut() {
             let scope = &mut **scope;
             if let Some(point) = scope.clicked_point {
-                if self.last_clicked_point == Some(point) {
+                let clicked_point3d = (scope.scope_type == crate::data::scope::ScopeType::XYZScope)
+                    .then_some(scope.clicked_point3d)
+                    .flatten();
+                if self.last_clicked_point == Some(point)
+                    && self.last_clicked_point3d == clicked_point3d
+                {
                     continue;
                 }
 
@@ -410,9 +614,17 @@ impl Panel for MeasurementPanel {
                 }
                 if let Some(marker_idx) = self.selected_marker {
                     let catch = self.markers[marker_idx].catch_trace.clone();
-                    let point = Self::snap_to_trace(scope, data.traces, &catch, point);
+                    let point3d = (scope.scope_type == crate::data::scope::ScopeType::XYZScope)
+                        .then_some(scope.clicked_point3d)
+                        .flatten();
+                    let point = if point3d.is_some() {
+                        point
+                    } else {
+                        Self::snap_to_trace(scope, data.traces, &catch, point)
+                    };
                     let marker = &mut self.markers[marker_idx];
                     marker.point = Some(point);
+                    marker.point3d = point3d;
                     marker.scope_id = Some(scope.id);
                     let marker_snapshot = marker.clone();
                     self.markers_dirty = true;
@@ -422,6 +634,7 @@ impl Panel for MeasurementPanel {
                         &marker_snapshot,
                     );
                     self.last_clicked_point = Some(point);
+                    self.last_clicked_point3d = clicked_point3d;
                     continue;
                 }
 
@@ -433,12 +646,11 @@ impl Panel for MeasurementPanel {
                 // implicitly hit the first measurement. (An armed
                 // "Take P1/P2" point slot does target a measurement
                 // even without a selection.)
-                if self.selected_measurement.is_none()
-                    && self.selected_point_index.is_none()
-                {
+                if self.selected_measurement.is_none() && self.selected_point_index.is_none() {
                     continue;
                 }
                 self.last_clicked_point = Some(point);
+                self.last_clicked_point3d = clicked_point3d;
 
                 // Choose target measurement index safely to avoid borrow conflicts
                 let target_idx = if let Some(idx) = self.selected_measurement {
@@ -453,16 +665,29 @@ impl Panel for MeasurementPanel {
                 };
                 let measurement = self.measurements.get_mut(target_idx).unwrap();
 
-                let point =
-                    Self::snap_to_trace(scope, data.traces, &measurement.catch_trace, point);
+                let point3d = (scope.scope_type == crate::data::scope::ScopeType::XYZScope)
+                    .then_some(scope.clicked_point3d)
+                    .flatten();
+                let point = if point3d.is_some() {
+                    point
+                } else {
+                    Self::snap_to_trace(scope, data.traces, &measurement.catch_trace, point)
+                };
 
+                let mut event_point_index = None;
                 if let Some(point_idx) = self.selected_point_index {
-                    match point_idx {
-                        0 => measurement.set_point1(point),
-                        1 => measurement.set_point2(point),
-                        _ => measurement.set_point(point),
+                    event_point_index = Some(point_idx);
+                    match (point_idx, point3d) {
+                        (0, Some(p)) => measurement.set_point1_3d(p),
+                        (1, Some(p)) => measurement.set_point2_3d(p),
+                        (0, None) => measurement.set_point1(point),
+                        (1, None) => measurement.set_point2(point),
+                        (_, Some(p)) => measurement.set_point3d(p),
+                        (_, None) => measurement.set_point(point),
                     }
                     self.selected_point_index = None;
+                } else if let Some(p) = point3d {
+                    measurement.set_point3d(p);
                 } else {
                     measurement.set_point(point);
                 }
@@ -491,20 +716,32 @@ impl Panel for MeasurementPanel {
                     } else {
                         crate::events::EventKind::MEASUREMENT_POINT
                     };
-                    let point_index =
-                        self.selected_point_index
-                            .unwrap_or(if p2.is_some() { 1 } else { 0 });
+                    let point_index = event_point_index.unwrap_or(if p2.is_some() { 1 } else { 0 });
+                    let (p1_3d, p2_3d) = measurement.get_points3d();
+                    let (delta_z, distance3d) = if let (Some(a), Some(b)) = (p1_3d, p2_3d) {
+                        let dz = b[2] - a[2];
+                        let dx = b[0] - a[0];
+                        let dy = b[1] - a[1];
+                        (Some(dz), Some((dx * dx + dy * dy + dz * dz).sqrt()))
+                    } else {
+                        (None, None)
+                    };
                     let mut evt = crate::events::PlotEvent::new(kind);
                     evt.measurement = Some(crate::events::MeasurementMeta {
                         point_index,
                         point,
+                        point3d,
                         measurement_name: Some(measurement.name.clone()),
                         p1,
                         p2,
+                        p1_3d,
+                        p2_3d,
                         delta_x,
                         delta_y,
+                        delta_z,
                         slope,
                         distance,
+                        distance3d,
                         trace: measurement.catch_trace.clone(),
                     });
                     ctrl.emit_filtered(evt);
@@ -519,6 +756,11 @@ impl Panel for MeasurementPanel {
         scope: &crate::data::scope::ScopeData,
         _traces: &crate::data::traces::TracesCollection,
     ) {
+        if scope.scope_type == crate::data::scope::ScopeType::XYZScope {
+            self.draw_xyz_overlays(plot_ui, scope);
+            return;
+        }
+
         // Measurement overlays
         let base_body = plot_ui.ctx().global_style().text_styles[&egui::TextStyle::Body].size;
         let marker_font_size = base_body * 1.5;
@@ -1001,9 +1243,7 @@ impl Panel for MeasurementPanel {
                     m.clear();
                 }
 
-                let rm_btn = ui
-                    .button(crate::icons::ICON_DELETE)
-                    .on_hover_text("Remove");
+                let rm_btn = ui.button(crate::icons::ICON_DELETE).on_hover_text("Remove");
                 if rm_btn.clicked() {
                     remove_this = true;
                 }
@@ -1034,8 +1274,10 @@ impl Panel for MeasurementPanel {
 
             // Show values for P1/P2 and delta if available
             let (p1, p2) = self.measurements[i].get_points();
+            let (p1_3d, p2_3d) = self.measurements[i].get_points3d();
             let x_range = (scope.x_axis.bounds.1 - scope.x_axis.bounds.0).abs();
             let y_range = (scope.y_axis.bounds.1 - scope.y_axis.bounds.0).abs();
+            let z_range = (scope.z_axis.bounds.1 - scope.z_axis.bounds.0).abs();
             let to_axis_value = |axis: &AxisSettings, v_plot: f64| -> f64 {
                 if axis.log_scale && v_plot > 0.0 {
                     10f64.powf(v_plot)
@@ -1047,11 +1289,20 @@ impl Panel for MeasurementPanel {
                 let mut p1_label = if let Some(p) = p1 {
                     let x_lin = to_axis_value(&scope.x_axis, p[0]);
                     let y_lin = to_axis_value(&scope.y_axis, p[1]);
-                    let p1_text = format!(
-                        "P1: x={}  y={}",
-                        scope.x_axis.format_value(x_lin, Some(x_range)),
-                        scope.y_axis.format_value(y_lin, Some(y_range))
-                    );
+                    let p1_text = if let Some(p3) = p1_3d {
+                        format!(
+                            "P1: x={}  y={}  z={}",
+                            scope.x_axis.format_value(p3[0], Some(x_range)),
+                            scope.y_axis.format_value(p3[1], Some(y_range)),
+                            scope.z_axis.format_value(p3[2], Some(z_range))
+                        )
+                    } else {
+                        format!(
+                            "P1: x={}  y={}",
+                            scope.x_axis.format_value(x_lin, Some(x_range)),
+                            scope.y_axis.format_value(y_lin, Some(y_range))
+                        )
+                    };
                     let resp = ui.colored_label(Color32::YELLOW, p1_text.clone());
                     if resp.double_clicked() {
                         ui.ctx().copy_text(p1_text);
@@ -1071,11 +1322,20 @@ impl Panel for MeasurementPanel {
                 let mut p2_label = if let Some(p) = p2 {
                     let x_lin = to_axis_value(&scope.x_axis, p[0]);
                     let y_lin = to_axis_value(&scope.y_axis, p[1]);
-                    let p2_text = format!(
-                        "P2: x={}  y={}",
-                        scope.x_axis.format_value(x_lin, Some(x_range)),
-                        scope.y_axis.format_value(y_lin, Some(y_range))
-                    );
+                    let p2_text = if let Some(p3) = p2_3d {
+                        format!(
+                            "P2: x={}  y={}  z={}",
+                            scope.x_axis.format_value(p3[0], Some(x_range)),
+                            scope.y_axis.format_value(p3[1], Some(y_range)),
+                            scope.z_axis.format_value(p3[2], Some(z_range))
+                        )
+                    } else {
+                        format!(
+                            "P2: x={}  y={}",
+                            scope.x_axis.format_value(x_lin, Some(x_range)),
+                            scope.y_axis.format_value(y_lin, Some(y_range))
+                        )
+                    };
                     let resp = ui.colored_label(Color32::LIGHT_BLUE, p2_text.clone());
                     if resp.double_clicked() {
                         ui.ctx().copy_text(p2_text);
@@ -1108,17 +1368,29 @@ impl Panel for MeasurementPanel {
                 } else {
                     f64::INFINITY
                 };
-                let diff_txt = self.format_delta_summary(
-                    scope,
-                    DeltaSummaryArgs {
-                        dx_lin,
-                        dy_lin,
-                        slope: slope_lin,
-                        x_range,
-                        y_range,
-                        multiline: false,
-                    },
-                );
+                let diff_txt = if let (Some(a), Some(b)) = (p1_3d, p2_3d) {
+                    let dz = b[2] - a[2];
+                    let dist3d = (dx_lin * dx_lin + dy_lin * dy_lin + dz * dz).sqrt();
+                    format!(
+                        "Δx={}  Δy={}  Δz={}  |Δ|={}",
+                        Self::format_axis_delta(&scope.x_axis, dx_lin, x_range),
+                        Self::format_axis_delta(&scope.y_axis, dy_lin, y_range),
+                        Self::format_axis_delta(&scope.z_axis, dz, z_range),
+                        Self::format_axis_delta(&scope.z_axis, dist3d, z_range),
+                    )
+                } else {
+                    self.format_delta_summary(
+                        scope,
+                        DeltaSummaryArgs {
+                            dx_lin,
+                            dy_lin,
+                            slope: slope_lin,
+                            x_range,
+                            y_range,
+                            multiline: false,
+                        },
+                    )
+                };
                 let mut diff_label = ui.colored_label(Color32::LIGHT_GREEN, diff_txt.clone());
                 diff_label = diff_label.on_hover_text("Delta between P1 and P2");
                 if diff_label.hovered() {
@@ -1292,9 +1564,7 @@ impl Panel for MeasurementPanel {
                     self.markers_dirty = true;
                 }
 
-                let rm_btn = ui
-                    .button(crate::icons::ICON_DELETE)
-                    .on_hover_text("Remove");
+                let rm_btn = ui.button(crate::icons::ICON_DELETE).on_hover_text("Remove");
                 if rm_btn.clicked() {
                     remove_this = true;
                 }
@@ -1349,11 +1619,21 @@ impl Panel for MeasurementPanel {
                     let y_range = (scope.y_axis.bounds.1 - scope.y_axis.bounds.0).abs();
                     let x_lin = to_axis_value(&scope.x_axis, p[0]);
                     let y_lin = to_axis_value(&scope.y_axis, p[1]);
-                    let txt = format!(
-                        "x={}  y={}",
-                        scope.x_axis.format_value(x_lin, Some(x_range)),
-                        scope.y_axis.format_value(y_lin, Some(y_range))
-                    );
+                    let txt = if let Some(p3) = self.markers[i].point3d {
+                        let z_range = (scope.z_axis.bounds.1 - scope.z_axis.bounds.0).abs();
+                        format!(
+                            "x={}  y={}  z={}",
+                            scope.x_axis.format_value(p3[0], Some(x_range)),
+                            scope.y_axis.format_value(p3[1], Some(y_range)),
+                            scope.z_axis.format_value(p3[2], Some(z_range))
+                        )
+                    } else {
+                        format!(
+                            "x={}  y={}",
+                            scope.x_axis.format_value(x_lin, Some(x_range)),
+                            scope.y_axis.format_value(y_lin, Some(y_range))
+                        )
+                    };
                     let marker_color = self.markers[i].color;
                     let mut lbl = ui.colored_label(marker_color, txt.clone());
                     lbl = lbl.on_hover_text("Click to reassign the marker point");
@@ -1429,6 +1709,7 @@ impl MeasurementPanel {
             selected_measurement.filter(|idx| *idx < self.measurements.len());
         self.selected_point_index = None;
         self.last_clicked_point = None;
+        self.last_clicked_point3d = None;
         self.hovered_measurement = None;
     }
 

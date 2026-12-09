@@ -452,6 +452,7 @@ impl ScopeSettingsUiPanel {
                 if let Some(y) = scope.trace_order.get(1) {
                     series.y = Axis3DSource::Trace(y.clone());
                 }
+                scope.z_axis.axis_type = AxisType::Time(TimeFormat::default());
                 scope.xyz_series.push(series);
                 *scope_changed = true;
             }
@@ -599,6 +600,7 @@ impl ScopeSettingsUiPanel {
                     .on_hover_text(format!("Rolling (x,t,z) surface using declared vector `{base}`"))
                     .clicked()
                 {
+                    scope.y_axis.axis_type = AxisType::Time(TimeFormat::default());
                     scope.surfaces3d.push(Surface3DDef::rolling_vector_waterfall(base, n, 10.0));
                     *scope_changed = true;
                 }
@@ -612,6 +614,7 @@ impl ScopeSettingsUiPanel {
                     .on_hover_text(format!("Stacked (x,y) time snapshots using `{xbase}` and `{ybase}`"))
                     .clicked()
                 {
+                    scope.z_axis.axis_type = AxisType::Time(TimeFormat::default());
                     scope.surfaces3d.push(Surface3DDef::stacked_vector_xy_snapshots(
                         xbase, ybase, n, 32, 0.1,
                     ));
