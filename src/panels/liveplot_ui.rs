@@ -3,15 +3,13 @@ use crate::app::ScreenshotCropTarget;
 use crate::data::data::{ScreenshotRequest, ScreenshotTarget};
 use crate::data::scope::{ScopeData, ScopeType};
 use crate::data::traces::{TraceRef, TracesCollection};
-use std::collections::HashSet;
+use crate::icons::{ICON_ADD, ICON_DELETE_SWEEP, ICON_REMOVE, ICON_VIEW_SIDEBAR, ICON_VISIBILITY};
 use egui::{Stroke, Ui, Visuals, WidgetText};
-use crate::icons::{
-    ICON_ADD, ICON_DELETE_SWEEP, ICON_REMOVE, ICON_VIEW_SIDEBAR, ICON_VISIBILITY,
-};
 use egui_tiles::{
     Behavior, Container, Linear, LinearDir, SimplificationOptions, TabState, Tabs, Tile, TileId,
     Tiles, Tree, UiResponse,
 };
+use std::collections::HashSet;
 
 pub struct LiveplotPanel {
     tree: Tree<ScopePanel>,
@@ -157,14 +155,17 @@ impl LiveplotPanel {
     /// Number of samples spanning a view-axis trace.
     const VIEW_TRACE_SAMPLES: usize = 512;
 
-    /// Regenerate the `x-<scope>` / `y-<scope>` view-axis traces for every XY
-    /// scope that has them enabled, and drop the ones no longer wanted.
+    /// Regenerate view-axis traces (`x-<scope>`, `y-<scope>`, `z-<scope>`
+    /// and `t-<scope>`) for every scope that has them enabled, and drop the
+    /// ones no longer wanted.
     ///
     /// Each trace holds identity samples `[v, v]` over the scope's current
-    /// axis bounds, so it works both as an XY-pair member (its y-values *are*
+    /// axis bounds, so it works both as an axis member (its y-values *are*
     /// the axis coordinates, and its timestamps match math outputs that were
     /// computed on the same grid) and as a math/formula input (`{x-scope}`
-    /// evaluates to the view coordinate).
+    /// evaluates to the view coordinate). XYZ scopes can publish all three
+    /// spatial axes; `t-<scope>` publishes the current data-time window so
+    /// computed XYZ lines can use time like any other trace.
     ///
     /// Called once per frame from `update_data`; bounds are read from the
     /// previous frame's render, so pan/zoom is tracked with one frame of lag.
@@ -172,27 +173,38 @@ impl LiveplotPanel {
         let mut wanted: Vec<(TraceRef, Vec<[f64; 2]>)> = Vec::new();
         for pane in self.scope_panels_mut() {
             let s = pane.get_data();
-            if s.scope_type != ScopeType::XYScope {
-                continue;
-            }
-            for (enabled, prefix, bounds) in [
-                (s.view_x_trace, "x", s.x_axis.bounds),
-                (s.view_y_trace, "y", s.y_axis.bounds),
-            ] {
+            let spatial_axes: &[(&str, bool, (f64, f64))] = match s.scope_type {
+                ScopeType::XYScope => &[
+                    ("x", s.view_x_trace, s.x_axis.bounds),
+                    ("y", s.view_y_trace, s.y_axis.bounds),
+                ],
+                ScopeType::XYZScope => &[
+                    ("x", s.view_x_trace, s.x_axis.bounds),
+                    ("y", s.view_y_trace, s.y_axis.bounds),
+                    ("z", s.view_z_trace, s.z_axis.bounds),
+                ],
+                ScopeType::TimeScope => &[],
+            };
+            for (prefix, enabled, bounds) in spatial_axes {
                 if !enabled {
                     continue;
                 }
                 wanted.push((
                     TraceRef(format!("{prefix}-{}", s.name)),
-                    Self::view_axis_points(bounds),
+                    Self::view_axis_points(*bounds),
+                ));
+            }
+            if s.view_time_trace {
+                wanted.push((
+                    TraceRef(format!("t-{}", s.name)),
+                    Self::view_axis_points(Self::time_view_bounds(s, traces)),
                 ));
             }
         }
         wanted.sort_by(|a, b| a.0 .0.cmp(&b.0 .0));
         wanted.dedup_by(|a, b| a.0 == b.0);
 
-        let wanted_names: HashSet<TraceRef> =
-            wanted.iter().map(|(n, _)| n.clone()).collect();
+        let wanted_names: HashSet<TraceRef> = wanted.iter().map(|(n, _)| n.clone()).collect();
 
         // Drop view traces that are no longer wanted (flag switched off,
         // scope deleted, renamed, or switched back to time mode).  The set
@@ -215,6 +227,31 @@ impl LiveplotPanel {
             }
             tr.set_live_points(&points);
             traces.view_trace_names.insert(name);
+        }
+    }
+
+    /// Bounds used for the published `t-<scope>` time axis. Time scopes use
+    /// their visible time range directly. Other scopes use the newest real
+    /// data timestamp and the scope time window; previously generated view
+    /// traces are deliberately ignored to avoid feedback into themselves.
+    fn time_view_bounds(
+        scope: &crate::data::scope::ScopeData,
+        traces: &TracesCollection,
+    ) -> (f64, f64) {
+        if scope.scope_type == ScopeType::TimeScope {
+            return scope.x_axis.bounds;
+        }
+        let latest = traces
+            .traces_iter()
+            .filter(|(name, _)| !traces.view_trace_names.contains(*name))
+            .filter_map(|(_, tr)| tr.live.back().map(|p| p[0]))
+            .fold(None, |acc: Option<f64>, t| {
+                Some(acc.map_or(t, |v| v.max(t)))
+            });
+        if let Some(latest) = latest {
+            (latest - scope.time_window.max(1e-9), latest)
+        } else {
+            (0.0, scope.time_window.max(1e-9))
         }
     }
 
@@ -470,35 +507,37 @@ impl LiveplotPanel {
             }
         }
 
-        let container = match layout {
-            crate::data::data::SplitLayout::Tabs => {
-                self.tree.tiles.insert_container(Tabs::new(pane_ids.clone()))
-            }
-            crate::data::data::SplitLayout::Grid => {
-                // Nested Linears rather than egui_tiles::Grid so the layout
-                // survives `scope_layout_state` round-trips (the serde has
-                // no Grid variant).
-                let cols = (n as f32).sqrt().ceil() as usize;
-                let mut rows: Vec<TileId> = Vec::new();
-                for chunk in pane_ids.chunks(cols.max(1)) {
-                    if chunk.len() == 1 {
-                        rows.push(chunk[0]);
+        let container =
+            match layout {
+                crate::data::data::SplitLayout::Tabs => self
+                    .tree
+                    .tiles
+                    .insert_container(Tabs::new(pane_ids.clone())),
+                crate::data::data::SplitLayout::Grid => {
+                    // Nested Linears rather than egui_tiles::Grid so the layout
+                    // survives `scope_layout_state` round-trips (the serde has
+                    // no Grid variant).
+                    let cols = (n as f32).sqrt().ceil() as usize;
+                    let mut rows: Vec<TileId> = Vec::new();
+                    for chunk in pane_ids.chunks(cols.max(1)) {
+                        if chunk.len() == 1 {
+                            rows.push(chunk[0]);
+                        } else {
+                            rows.push(self.tree.tiles.insert_container(Linear::new(
+                                LinearDir::Horizontal,
+                                chunk.to_vec(),
+                            )));
+                        }
+                    }
+                    if rows.len() == 1 {
+                        rows[0]
                     } else {
-                        rows.push(self.tree.tiles.insert_container(Linear::new(
-                            LinearDir::Horizontal,
-                            chunk.to_vec(),
-                        )));
+                        self.tree
+                            .tiles
+                            .insert_container(Linear::new(LinearDir::Vertical, rows))
                     }
                 }
-                if rows.len() == 1 {
-                    rows[0]
-                } else {
-                    self.tree
-                        .tiles
-                        .insert_container(Linear::new(LinearDir::Vertical, rows))
-                }
-            }
-        };
+            };
 
         match self.tree.root.and_then(|r| self.tree.tiles.get_mut(r)) {
             Some(Tile::Container(Container::Tabs(tabs))) => {
@@ -524,10 +563,8 @@ impl LiveplotPanel {
 
         if remove_from_original {
             let pane_set: std::collections::HashSet<TileId> = pane_ids.iter().copied().collect();
-            let split_names: std::collections::HashSet<&crate::data::traces::TraceRef> = groups
-                .iter()
-                .flat_map(|g| g.elements.iter())
-                .collect();
+            let split_names: std::collections::HashSet<&crate::data::traces::TraceRef> =
+                groups.iter().flat_map(|g| g.elements.iter()).collect();
             for (tile_id, tile) in self.tree.tiles.iter_mut() {
                 if pane_set.contains(tile_id) {
                     continue;

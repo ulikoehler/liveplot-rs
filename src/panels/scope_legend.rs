@@ -206,6 +206,19 @@ pub fn xy_pair_item_id(x: &TraceRef, y: &TraceRef) -> egui_plot::ItemId {
     egui_plot::ItemId::new(("liveplot_xy_pair", &x.0, &y.0))
 }
 
+/// Item id for one streamed XYZ series row. XYZ legend state is stored on the
+/// series itself (`visible`); the index only needs to make rows unique within
+/// one legend frame.
+pub fn xyz_series_item_id(index: usize) -> egui_plot::ItemId {
+    egui_plot::ItemId::new(("liveplot_xyz_series", index))
+}
+
+/// Item id for one XYZ math-surface row. As with series rows, visibility is
+/// authoritative on the surface definition.
+pub fn xyz_surface_item_id(index: usize) -> egui_plot::ItemId {
+    egui_plot::ItemId::new(("liveplot_xyz_surface", index))
+}
+
 /// Item id shared by all items of a threshold definition.
 pub fn threshold_item_id(name: &str) -> egui_plot::ItemId {
     egui_plot::ItemId::new(("liveplot_threshold", name))

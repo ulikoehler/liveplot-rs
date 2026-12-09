@@ -12,8 +12,11 @@ use crate::data::traces::{TraceRef, TracesCollection};
 use std::collections::HashSet;
 
 /// Source for one spatial axis of a streamed 3D line.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub enum Axis3DSource {
+    /// No binding yet; the axis evaluates to a gap until configured.
+    #[default]
+    None,
     /// Sample a trace with last-sample-hold semantics on the series time grid.
     Trace(TraceRef),
     /// Use the sample timestamp.
@@ -24,11 +27,6 @@ pub enum Axis3DSource {
     Constant(f64),
 }
 
-impl Default for Axis3DSource {
-    fn default() -> Self {
-        Self::Constant(0.0)
-    }
-}
 
 /// Source for the scalar fourth/color axis.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -81,6 +79,16 @@ impl Default for XyzSeriesBinding {
 }
 
 impl XyzSeriesBinding {
+    /// Unique trace dependencies of this binding, including color expressions.
+    pub fn trace_refs(&self) -> Vec<TraceRef> {
+        collect_binding_traces(self)
+    }
+
+    /// Whether this binding references `trace` on any spatial or color axis.
+    pub fn uses_trace(&self, trace: &TraceRef) -> bool {
+        self.trace_refs().iter().any(|t| t == trace)
+    }
+
     /// Ordinary `(x,y,z)` trajectory from three scalar traces.
     pub fn xyz_traces(x: impl Into<String>, y: impl Into<String>, z: impl Into<String>) -> Self {
         Self {
@@ -381,6 +389,7 @@ fn color_source_trace(src: &Color3DSource) -> Option<&TraceRef> {
 
 fn axis_label(src: &Axis3DSource) -> String {
     match src {
+        Axis3DSource::None => "empty".to_string(),
         Axis3DSource::Trace(name) => name.to_string(),
         Axis3DSource::Time => "t".to_string(),
         Axis3DSource::Index => "index".to_string(),
@@ -422,6 +431,7 @@ fn eval_axis(
     samplers: &mut [(TraceRef, TraceSampler<'_>)],
 ) -> f64 {
     match src {
+        Axis3DSource::None => f64::NAN,
         Axis3DSource::Trace(name) => samplers
             .iter_mut()
             .find(|(n, _)| n == name)
@@ -447,6 +457,21 @@ fn decimated_indices(len: usize, max_points: usize) -> Vec<usize> {
         out.push(len - 1);
     }
     out
+}
+
+/// Display label for an XYZ series binding: the explicit label when present,
+/// otherwise a compact `x × y × z` binding description.
+pub fn xyz_series_label(binding: &XyzSeriesBinding) -> String {
+    if binding.label.trim().is_empty() {
+        format!(
+            "{} × {} × {}",
+            axis_label(&binding.x),
+            axis_label(&binding.y),
+            axis_label(&binding.z)
+        )
+    } else {
+        binding.label.clone()
+    }
 }
 
 /// Build one streamed XYZ line. Returns `None` when no finite points exist.
@@ -544,16 +569,7 @@ pub fn build_line_instance(
     if positions.is_empty() {
         return None;
     }
-    let label = if binding.label.trim().is_empty() {
-        format!(
-            "{} × {} × {}",
-            axis_label(&binding.x),
-            axis_label(&binding.y),
-            axis_label(&binding.z)
-        )
-    } else {
-        binding.label.clone()
-    };
+    let label = xyz_series_label(binding);
     Some(LineInstance3D {
         label,
         positions,

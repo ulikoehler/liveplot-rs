@@ -824,7 +824,49 @@ impl ScopePanel {
                     self.data.z_axis.bounds.1 = z_max_tmp;
                 }
                 if ui
+                    .button("Fit Z")
+                    .on_hover_text("Fit Z to the visible 3D scene")
+                    .clicked()
+                {
+                    self.data.z_axis.auto_fit = true;
+                    self.data.xyz_stable_bounds = None;
+                    ui.close();
+                }
+                if ui
                     .checkbox(&mut self.data.z_axis.auto_fit, "Auto Fit Z")
+                    .changed()
+                {
+                    ui.close();
+                }
+            });
+
+            // The scalar color axis follows the same fit contract as the
+            // spatial axes: manual bounds are authoritative while auto-fit is
+            // off; Fit Color re-enables auto-fit and drops the smoothed bounds
+            // so the next scene frame snaps to the visible scalar range.
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.strong("Color");
+                ui.label("Min:");
+                let r1 =
+                    ui.add(egui::DragValue::new(&mut self.data.color_axis.bounds.0).speed(0.1));
+                ui.label("Max:");
+                let r2 =
+                    ui.add(egui::DragValue::new(&mut self.data.color_axis.bounds.1).speed(0.1));
+                if r1.changed() || r2.changed() {
+                    self.data.color_axis.auto_fit = false;
+                }
+                if ui
+                    .button("Fit Color")
+                    .on_hover_text("Fit the color axis to visible scalar data")
+                    .clicked()
+                {
+                    self.data.color_axis.auto_fit = true;
+                    self.data.xyz_stable_color_bounds = None;
+                    ui.close();
+                }
+                if ui
+                    .checkbox(&mut self.data.color_axis.auto_fit, "Auto Fit Color")
                     .changed()
                 {
                     ui.close();
@@ -2493,11 +2535,16 @@ impl ScopePanel {
         self.handle_plot_click(&plot_resp.response, &plot_resp.transform, traces);
 
         // Handle drag-drop of traces from the traces list onto the scope plot.
-        self.handle_trace_drop(ui, &plot_resp.response);
+        self.handle_trace_drop(ui, &plot_resp.response, traces);
     }
 
     /// Accept trace drops from the main traces table drag.
-    fn handle_trace_drop(&mut self, ui: &mut Ui, plot_response: &egui::Response) {
+    fn handle_trace_drop(
+        &mut self,
+        ui: &mut Ui,
+        plot_response: &egui::Response,
+        traces: &crate::data::traces::TracesCollection,
+    ) {
         use super::scope_settings_ui::DragPayload;
 
         let drag_payload: Option<DragPayload> = ui
@@ -2520,6 +2567,11 @@ impl ScopePanel {
                         super::scope_settings_ui::DragItem::XyPair { x, y, look } => {
                             let members: Vec<_> =
                                 [x.clone(), y.clone()].into_iter().flatten().collect();
+                            if self.data.scope_type == ScopeType::XYZScope {
+                                for member in members.iter().cloned() {
+                                    self.data.assign_new_traces(vec![member], traces);
+                                }
+                            }
                             if is_xy {
                                 // Skip pairs whose members are already present.
                                 let exists = self.data.xy_pairs.iter().any(|(px, py, _)| {
@@ -2559,41 +2611,9 @@ impl ScopePanel {
                                     self.data.xy_pairs.push((Some(trace.clone()), None, look));
                                 }
                             } else if self.data.scope_type == ScopeType::XYZScope {
-                                // Fill X, then Y, then Z of the newest series.
-                                // Constant(0) is the UI-created empty slot convention.
-                                fn empty_slot(axis: &crate::data::scene3d::Axis3DSource) -> bool {
-                                    matches!(axis, crate::data::scene3d::Axis3DSource::Constant(v) if *v == 0.0)
-                                }
-                                let mut look = TraceLook::default();
-                                if self.data.xyz_series.is_empty()
-                                    || !empty_slot(
-                                        &self.data.xyz_series.last().expect("non-empty").z,
-                                    )
-                                {
-                                    look.visible = true;
-                                    self.data.xyz_series.push(
-                                        crate::data::scene3d::XyzSeriesBinding {
-                                            look,
-                                            ..Default::default()
-                                        },
-                                    );
-                                }
-                                if let Some(series) = self.data.xyz_series.last_mut() {
-                                    if empty_slot(&series.x) {
-                                        series.x = crate::data::scene3d::Axis3DSource::Trace(
-                                            trace.clone(),
-                                        );
-                                    } else if empty_slot(&series.y) {
-                                        series.y = crate::data::scene3d::Axis3DSource::Trace(
-                                            trace.clone(),
-                                        );
-                                    } else if empty_slot(&series.z) {
-                                        series.z = crate::data::scene3d::Axis3DSource::Trace(
-                                            trace.clone(),
-                                        );
-                                    }
-                                }
-                                self.data.scene3d_cache = None;
+                                // Use the same automatic XYZ row filling as external
+                                // trace assignment.
+                                self.data.assign_new_traces(vec![trace.clone()], traces);
                             }
                             if !self.data.trace_order.iter().any(|t| t == trace) {
                                 self.data.trace_order.push(trace.clone());

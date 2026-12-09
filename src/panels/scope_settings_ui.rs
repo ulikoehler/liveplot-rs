@@ -1,18 +1,18 @@
 use crate::data::data::LivePlotRequests;
 use crate::data::scene3d::{
-    Axis3DSource, Color3DSource, ColorMap3D, Surface3DDef, SurfaceGeometry3D,
-    SurfaceTimeMode3D, XyzSeriesBinding,
+    Axis3DSource, Color3DSource, ColorMap3D, Surface3DDef, SurfaceGeometry3D, SurfaceTimeMode3D,
+    XyzSeriesBinding,
 };
 use crate::data::scope::{AxisType, LegendPosition, ScopeData, ScopeType, TimeFormat, ValueFormat};
 use crate::data::trace_look::TraceLook;
 use crate::data::traces::TraceRef;
 use crate::data::traces::TracesCollection;
-use eframe::egui;
-use egui::{Color32, Id, Ui};
-use egui_dnd::dnd;
 use crate::icons::{
     ICON_DELETE, ICON_DRAG_INDICATOR, ICON_EDIT, ICON_EXPAND_LESS, ICON_EXPAND_MORE, ICON_PALETTE,
 };
+use eframe::egui;
+use egui::{Color32, Id, Ui};
+use egui_dnd::dnd;
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 
@@ -224,6 +224,26 @@ enum PairCell {
     Y,
 }
 
+/// Which cell of an XYZ series row a drop landed on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum XyzCell {
+    X,
+    Y,
+    Z,
+    Color,
+}
+
+impl XyzCell {
+    fn next(self) -> (Self, bool) {
+        match self {
+            Self::X => (Self::Y, false),
+            Self::Y => (Self::Z, false),
+            Self::Z => (Self::Color, false),
+            Self::Color => (Self::X, true),
+        }
+    }
+}
+
 /// Bundled arguments for [`ScopeSettingsUiPanel::render_scope_assignment`].
 pub struct ScopeAssignmentArgs<'a> {
     pub scope: &'a mut ScopeData,
@@ -265,9 +285,9 @@ fn trace_tooltip(traces_collection: &TracesCollection, trace: &TraceRef) -> Stri
 }
 
 impl ScopeSettingsUiPanel {
-
     fn axis3d_to_text(axis: &Axis3DSource) -> String {
         match axis {
+            Axis3DSource::None => String::new(),
             Axis3DSource::Trace(t) => t.0.clone(),
             Axis3DSource::Time => "t".to_string(),
             Axis3DSource::Index => "index".to_string(),
@@ -278,7 +298,7 @@ impl ScopeSettingsUiPanel {
     fn axis3d_from_text(text: &str) -> Axis3DSource {
         let trimmed = text.trim();
         match trimmed {
-            "" => Axis3DSource::Constant(0.0),
+            "" => Axis3DSource::None,
             "t" | "time" => Axis3DSource::Time,
             "index" | "i" => Axis3DSource::Index,
             _ => {
@@ -337,6 +357,240 @@ impl ScopeSettingsUiPanel {
         }
     }
 
+    fn xyz_binding_is_empty(series: &XyzSeriesBinding) -> bool {
+        matches!(series.x, Axis3DSource::None)
+            && matches!(series.y, Axis3DSource::None)
+            && matches!(series.z, Axis3DSource::None)
+            && matches!(series.color, Color3DSource::Fixed)
+    }
+
+    /// Apply a payload dropped onto an XYZ series cell or the list end.
+    ///
+    /// Lone traces fill cells cyclically from the drop cell in the order
+    /// X → Y → Z → color, then continue on the next row. This mirrors the
+    /// alternating X/Y behavior of XY scopes while making the fourth color
+    /// channel optional: rows without a color trace keep their fixed look
+    /// color.
+    fn apply_xyz_drop(
+        series_list: &mut Vec<XyzSeriesBinding>,
+        idx: usize,
+        cell: XyzCell,
+        payload: &DragPayload,
+        traces_collection: &TracesCollection,
+    ) {
+        let moved = payload.trace_refs();
+        if moved.is_empty() {
+            return;
+        }
+
+        // Move semantics: a trace occupies only one XYZ cell. Clear all old
+        // occurrences before placing the payload copies in their new cells.
+        for series in series_list.iter_mut() {
+            for axis in [&mut series.x, &mut series.y, &mut series.z] {
+                if matches!(axis, Axis3DSource::Trace(t) if moved.contains(t)) {
+                    *axis = Axis3DSource::None;
+                }
+            }
+            if matches!(&series.color, Color3DSource::Trace(t) if moved.contains(t)) {
+                series.color = Color3DSource::Fixed;
+            }
+        }
+
+        let mut row = idx;
+        let mut cell = cell;
+        let place_one = |series_list: &mut Vec<XyzSeriesBinding>,
+                         trace: &TraceRef,
+                         row: usize,
+                         cell: XyzCell| {
+            while series_list.len() <= row {
+                series_list.push(XyzSeriesBinding {
+                    look: TraceLook::new(series_list.len()),
+                    ..Default::default()
+                });
+            }
+            let series = &mut series_list[row];
+            if Self::xyz_binding_is_empty(series) {
+                series.look = Self::look_of(traces_collection, trace);
+            }
+            match cell {
+                XyzCell::X => series.x = Axis3DSource::Trace(trace.clone()),
+                XyzCell::Y => series.y = Axis3DSource::Trace(trace.clone()),
+                XyzCell::Z => series.z = Axis3DSource::Trace(trace.clone()),
+                XyzCell::Color => series.color = Color3DSource::Trace(trace.clone()),
+            }
+        };
+
+        for item in payload.items.iter() {
+            let mut members: Vec<TraceRef> = match item {
+                DragItem::Trace(t) => vec![t.clone()],
+                DragItem::XyPair { x, y, .. } => {
+                    [x.clone(), y.clone()].into_iter().flatten().collect()
+                }
+            };
+            for trace in members.drain(..) {
+                place_one(series_list, &trace, row, cell);
+                let (next, next_row) = cell.next();
+                cell = next;
+                if next_row {
+                    row += 1;
+                }
+            }
+        }
+    }
+
+    /// Render one spatial-axis cell of the XYZ trace grid. Trace cells are
+    /// draggable, empty cells are drop targets, and special sources (time,
+    /// index, constants) can be cleared back to an empty droppable cell.
+    #[allow(clippy::too_many_arguments)]
+    fn render_xyz_axis_cell(
+        ui: &mut Ui,
+        id_salt: impl Hash + std::fmt::Debug,
+        scope_id: usize,
+        axis: &mut Axis3DSource,
+        width: f32,
+        global_dragging: &mut Option<DragPayload>,
+        drag_active: bool,
+        traces_collection: &TracesCollection,
+        changed: &mut bool,
+    ) -> Option<DragPayload> {
+        let mut dropped = None;
+        let mut clear = false;
+        ui.allocate_ui(egui::vec2(width, 20.0), |ui| {
+            ui.set_width(width);
+            if let Axis3DSource::Trace(trace) = axis {
+                let trace_name = trace.0.clone();
+                ui.horizontal(|ui| {
+                    let resp = ui
+                        .add(
+                            egui::Label::new(trace_name.clone())
+                                .truncate()
+                                .show_tooltip_when_elided(true)
+                                .sense(egui::Sense::click_and_drag()),
+                        )
+                        .on_hover_text(trace_tooltip(traces_collection, trace));
+                    if resp.drag_started() || resp.dragged() {
+                        *global_dragging = Some(DragPayload::single(
+                            TraceRef::new(trace_name.clone()),
+                            Some(scope_id),
+                        ));
+                        ui.output_mut(|o| o.cursor_icon = egui::CursorIcon::Grabbing);
+                        ui.ctx().request_repaint();
+                    }
+                    if ui
+                        .small_button(ICON_DELETE.codepoint)
+                        .on_hover_text("Clear this axis cell")
+                        .clicked()
+                    {
+                        clear = true;
+                    }
+                });
+            } else if matches!(axis, Axis3DSource::None) {
+                if let Some(payload) = Self::render_drop_slot(
+                    ui,
+                    id_salt,
+                    global_dragging.as_ref(),
+                    drag_active,
+                    "Drop trace",
+                ) {
+                    dropped = Some(payload);
+                    *global_dragging = None;
+                }
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label(Self::axis3d_to_text(axis));
+                    if ui
+                        .small_button(ICON_DELETE.codepoint)
+                        .on_hover_text("Clear special axis source")
+                        .clicked()
+                    {
+                        clear = true;
+                    }
+                });
+            }
+        });
+        if clear {
+            *axis = Axis3DSource::None;
+            *changed = true;
+        }
+        dropped
+    }
+
+    /// Render the optional color cell of the XYZ trace grid. `Fixed` is the
+    /// empty state and means the series uses its fixed [`TraceLook`] color.
+    #[allow(clippy::too_many_arguments)]
+    fn render_xyz_color_cell(
+        ui: &mut Ui,
+        id_salt: impl Hash + std::fmt::Debug,
+        scope_id: usize,
+        color: &mut Color3DSource,
+        width: f32,
+        global_dragging: &mut Option<DragPayload>,
+        drag_active: bool,
+        traces_collection: &TracesCollection,
+        changed: &mut bool,
+    ) -> Option<DragPayload> {
+        let mut dropped = None;
+        let mut clear = false;
+        ui.allocate_ui(egui::vec2(width, 20.0), |ui| {
+            ui.set_width(width);
+            if let Color3DSource::Trace(trace) = color {
+                let trace_name = trace.0.clone();
+                ui.horizontal(|ui| {
+                    let resp = ui
+                        .add(
+                            egui::Label::new(trace_name.clone())
+                                .truncate()
+                                .show_tooltip_when_elided(true)
+                                .sense(egui::Sense::click_and_drag()),
+                        )
+                        .on_hover_text(trace_tooltip(traces_collection, trace));
+                    if resp.drag_started() || resp.dragged() {
+                        *global_dragging = Some(DragPayload::single(
+                            TraceRef::new(trace_name.clone()),
+                            Some(scope_id),
+                        ));
+                        ui.output_mut(|o| o.cursor_icon = egui::CursorIcon::Grabbing);
+                        ui.ctx().request_repaint();
+                    }
+                    if ui
+                        .small_button(ICON_DELETE.codepoint)
+                        .on_hover_text("Use fixed series color")
+                        .clicked()
+                    {
+                        clear = true;
+                    }
+                });
+            } else if matches!(color, Color3DSource::Fixed) {
+                if let Some(payload) = Self::render_drop_slot(
+                    ui,
+                    id_salt,
+                    global_dragging.as_ref(),
+                    drag_active,
+                    "fixed / drop",
+                ) {
+                    dropped = Some(payload);
+                    *global_dragging = None;
+                }
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label(Self::color3d_to_text(color));
+                    if ui
+                        .small_button(ICON_DELETE.codepoint)
+                        .on_hover_text("Use fixed series color")
+                        .clicked()
+                    {
+                        clear = true;
+                    }
+                });
+            }
+        });
+        if clear {
+            *color = Color3DSource::Fixed;
+            *changed = true;
+        }
+        dropped
+    }
+
     /// Minimal-but-complete XYZ content editor. Text fields intentionally use
     /// a compact grammar so all bindings remain editable even before traces
     /// arrive: axis fields accept `trace-name`, `t`, `index`, or a number;
@@ -346,87 +600,187 @@ impl ScopeSettingsUiPanel {
         ui: &mut Ui,
         scope: &mut ScopeData,
         traces_collection: &TracesCollection,
+        global_dragging: &mut Option<DragPayload>,
         scope_changed: &mut bool,
-    ) {
+    ) -> Option<(usize, DragPayload)> {
         ui.label(
             egui::RichText::new("XYZ series")
                 .strong()
                 .color(ui.visuals().text_color()),
         );
+
+        let scope_id = scope.id;
+        let available_w = ui.available_width().max(320.0);
+        let chrome_w = 132.0;
+        let cell_w = ((available_w - chrome_w - 34.0) / 4.0).clamp(56.0, 150.0);
+
+        // Header row: the optional fourth channel is deliberately labelled
+        // "Color (fixed)" in its empty state rather than being required.
+        ui.horizontal(|ui| {
+            ui.add_space(chrome_w);
+            for title in ["X", "Y", "Z", "Color"] {
+                ui.allocate_ui(egui::vec2(cell_w, 14.0), |ui| {
+                    ui.centered_and_justified(|ui| {
+                        ui.strong(title);
+                    });
+                });
+            }
+        });
+
         let mut remove_series = None;
+        let mut pending_drop: Option<(usize, XyzCell, DragPayload)> = None;
+        let drag_active = global_dragging.is_some();
+
         for idx in 0..scope.xyz_series.len() {
             let series = &mut scope.xyz_series[idx];
-            ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut series.visible, "");
-                ui.label(format!("{}.", idx + 1));
-                ui.label("Label:");
-                if ui
-                    .add(egui::TextEdit::singleline(&mut series.label).desired_width(90.0))
-                    .changed()
-                {
-                    *scope_changed = true;
+            ui.horizontal(|ui| {
+                ui.allocate_ui(egui::vec2(18.0, 20.0), |ui| {
+                    if ui.checkbox(&mut series.visible, "").changed() {
+                        *scope_changed = true;
+                    }
+                });
+                ui.allocate_ui(egui::vec2(28.0, 20.0), |ui| {
+                    if ui
+                        .color_edit_button_srgba(&mut series.look.color)
+                        .on_hover_text("Fixed series color (used when the color cell is empty)")
+                        .changed()
+                    {
+                        *scope_changed = true;
+                    }
+                });
+                ui.allocate_ui(egui::vec2(66.0, 20.0), |ui| {
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut series.label)
+                                .desired_width(62.0)
+                                .hint_text("label"),
+                        )
+                        .changed()
+                    {
+                        *scope_changed = true;
+                    }
+                });
+
+                for (cell, axis, salt) in [
+                    (XyzCell::X, &mut series.x, "x"),
+                    (XyzCell::Y, &mut series.y, "y"),
+                    (XyzCell::Z, &mut series.z, "z"),
+                ] {
+                    let cell_drag_active = drag_active || global_dragging.is_some();
+                    if let Some(payload) = Self::render_xyz_axis_cell(
+                        ui,
+                        ("xyz_cell", scope_id, idx, salt),
+                        scope_id,
+                        axis,
+                        cell_w,
+                        global_dragging,
+                        cell_drag_active,
+                        traces_collection,
+                        scope_changed,
+                    ) {
+                        pending_drop = Some((idx, cell, payload));
+                    }
                 }
-                if ui.button(ICON_DELETE.codepoint).clicked() {
+                let cell_drag_active = drag_active || global_dragging.is_some();
+                if let Some(payload) = Self::render_xyz_color_cell(
+                    ui,
+                    ("xyz_cell", scope_id, idx, "color"),
+                    scope_id,
+                    &mut series.color,
+                    cell_w,
+                    global_dragging,
+                    cell_drag_active,
+                    traces_collection,
+                    scope_changed,
+                ) {
+                    pending_drop = Some((idx, XyzCell::Color, payload));
+                }
+
+                if ui
+                    .small_button(ICON_DELETE.codepoint)
+                    .on_hover_text("Remove this XYZ series")
+                    .clicked()
+                {
                     remove_series = Some(idx);
                 }
             });
-            ui.horizontal_wrapped(|ui| {
-                *scope_changed |= Self::edit_axis3d(ui, "X", &mut series.x, 86.0);
-                *scope_changed |= Self::edit_axis3d(ui, "Y", &mut series.y, 86.0);
-                *scope_changed |= Self::edit_axis3d(ui, "Z", &mut series.z, 86.0);
-            });
-            ui.horizontal_wrapped(|ui| {
-                let mut color_text = Self::color3d_to_text(&series.color);
-                ui.label("Color:");
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut color_text)
-                            .desired_width(130.0)
-                            .hint_text("fixed,z,t,trace,number,expr:…"),
-                    )
-                    .changed()
-                {
-                    series.color = Self::color3d_from_text(&color_text);
-                    *scope_changed = true;
-                }
-                ui.label("Width:");
-                if ui
-                    .add(egui::DragValue::new(&mut series.look.width).range(0.5..=12.0).speed(0.1))
-                    .changed()
-                {
-                    *scope_changed = true;
-                }
-                ui.label("Max pts:");
-                if ui
-                    .add(egui::DragValue::new(&mut series.max_render_points).range(32..=100_000))
-                    .changed()
-                {
-                    *scope_changed = true;
-                }
-                let missing = [&series.x, &series.y, &series.z]
-                    .iter()
-                    .filter_map(|axis| match axis {
-                        Axis3DSource::Trace(t) if traces_collection.get_trace(t).is_none() => {
-                            Some(t.0.clone())
+
+            // Advanced bindings remain available for non-trace sources. The
+            // grid above is the trace-oriented XY-style workflow; these text
+            // fields cover constants, time/index sources, expressions, and
+            // numeric render limits without giving up either workflow.
+            egui::CollapsingHeader::new("advanced")
+                .id_salt(("xyz_series_advanced", scope_id, idx))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        *scope_changed |= Self::edit_axis3d(ui, "X", &mut series.x, 86.0);
+                        *scope_changed |= Self::edit_axis3d(ui, "Y", &mut series.y, 86.0);
+                        *scope_changed |= Self::edit_axis3d(ui, "Z", &mut series.z, 86.0);
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        let mut color_text = Self::color3d_to_text(&series.color);
+                        ui.label("Color:");
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut color_text)
+                                    .desired_width(130.0)
+                                    .hint_text("fixed,z,t,trace,number,expr:…"),
+                            )
+                            .changed()
+                        {
+                            series.color = Self::color3d_from_text(&color_text);
+                            *scope_changed = true;
                         }
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>();
-                if !missing.is_empty() {
-                    ui.label(
-                        egui::RichText::new("pending")
-                            .small()
-                            .color(ui.visuals().warn_fg_color),
-                    )
-                    .on_hover_text(format!("Waiting for: {}", missing.join(", ")));
-                }
-            });
+                        ui.label("Width:");
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut series.look.width)
+                                    .range(0.5..=12.0)
+                                    .speed(0.1),
+                            )
+                            .changed()
+                        {
+                            *scope_changed = true;
+                        }
+                        ui.label("Max pts:");
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut series.max_render_points)
+                                    .range(32..=100_000),
+                            )
+                            .changed()
+                        {
+                            *scope_changed = true;
+                        }
+                        let missing = [&series.x, &series.y, &series.z]
+                            .iter()
+                            .filter_map(|axis| match axis {
+                                Axis3DSource::Trace(t)
+                                    if traces_collection.get_trace(t).is_none() =>
+                                {
+                                    Some(t.0.clone())
+                                }
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>();
+                        if !missing.is_empty() {
+                            ui.label(
+                                egui::RichText::new("pending")
+                                    .small()
+                                    .color(ui.visuals().warn_fg_color),
+                            )
+                            .on_hover_text(format!("Waiting for: {}", missing.join(", ")));
+                        }
+                    });
+                });
             ui.separator();
         }
+
         if let Some(idx) = remove_series {
             scope.xyz_series.remove(idx);
             *scope_changed = true;
         }
+
         ui.horizontal_wrapped(|ui| {
             if ui.button("Add XYZ series").clicked() {
                 scope.xyz_series.push(XyzSeriesBinding {
@@ -457,6 +811,48 @@ impl ScopeSettingsUiPanel {
                 *scope_changed = true;
             }
         });
+
+        if let Some(payload) = Self::render_drop_slot(
+            ui,
+            ("xyz_series_drop_end", scope_id),
+            global_dragging.as_ref(),
+            drag_active || global_dragging.is_some(),
+            "Drop trace(s) — fills X/Y/Z/color columns",
+        ) {
+            pending_drop = Some((scope.xyz_series.len(), XyzCell::X, payload));
+            *global_dragging = None;
+        }
+
+        let mut dropped_payload = None;
+        if let Some((idx, cell, payload)) = pending_drop {
+            dropped_payload = Some((idx, payload.clone()));
+            let target_row = idx.min(scope.xyz_series.len());
+            Self::apply_xyz_drop(
+                &mut scope.xyz_series,
+                target_row,
+                cell,
+                &payload,
+                traces_collection,
+            );
+            *scope_changed = true;
+        }
+
+        // Keep the scope membership list synchronized with the XYZ grid. This
+        // makes controller state, persistence, hover/recolor logic, and trace
+        // removal behave like time/XY scopes even though XYZ rows carry a
+        // richer four-column binding.
+        let mut order = Vec::new();
+        for series in &scope.xyz_series {
+            for trace in series.trace_refs() {
+                if !order.contains(&trace) {
+                    order.push(trace);
+                }
+            }
+        }
+        if scope.trace_order != order {
+            scope.trace_order = order;
+            *scope_changed = true;
+        }
 
         ui.separator();
         ui.horizontal_wrapped(|ui| {
@@ -597,31 +993,43 @@ impl ScopeSettingsUiPanel {
                 let n = group.shape.len();
                 if ui
                     .button("Add vector waterfall")
-                    .on_hover_text(format!("Rolling (x,t,z) surface using declared vector `{base}`"))
+                    .on_hover_text(format!(
+                        "Rolling (x,t,z) surface using declared vector `{base}`"
+                    ))
                     .clicked()
                 {
                     scope.y_axis.axis_type = AxisType::Time(TimeFormat::default());
-                    scope.surfaces3d.push(Surface3DDef::rolling_vector_waterfall(base, n, 10.0));
+                    scope
+                        .surfaces3d
+                        .push(Surface3DDef::rolling_vector_waterfall(base, n, 10.0));
                     *scope_changed = true;
                 }
             }
             if vector_groups.len() >= 2 {
                 let xbase = vector_groups[0].base.0.clone();
                 let ybase = vector_groups[1].base.0.clone();
-                let n = vector_groups[0].shape.len().min(vector_groups[1].shape.len());
+                let n = vector_groups[0]
+                    .shape
+                    .len()
+                    .min(vector_groups[1].shape.len());
                 if ui
                     .button("Add XY time stack")
-                    .on_hover_text(format!("Stacked (x,y) time snapshots using `{xbase}` and `{ybase}`"))
+                    .on_hover_text(format!(
+                        "Stacked (x,y) time snapshots using `{xbase}` and `{ybase}`"
+                    ))
                     .clicked()
                 {
                     scope.z_axis.axis_type = AxisType::Time(TimeFormat::default());
-                    scope.surfaces3d.push(Surface3DDef::stacked_vector_xy_snapshots(
-                        xbase, ybase, n, 32, 0.1,
-                    ));
+                    scope
+                        .surfaces3d
+                        .push(Surface3DDef::stacked_vector_xy_snapshots(
+                            xbase, ybase, n, 32, 0.1,
+                        ));
                     *scope_changed = true;
                 }
             }
         });
+        dropped_payload
     }
     fn render_scope_settings(
         &mut self,
@@ -712,18 +1120,39 @@ impl ScopeSettingsUiPanel {
                 }
             }
 
-            if scope.scope_type == ScopeType::XYScope {
-                ui.checkbox(&mut scope.view_x_trace, "x-trace")
-                    .on_hover_text(format!(
-                        "Add an \"x-{}\" trace of the current x-axis view to the trace list",
-                        scope.name
-                    ));
-                ui.checkbox(&mut scope.view_y_trace, "y-trace")
-                    .on_hover_text(format!(
-                        "Add a \"y-{}\" trace of the current y-axis view to the trace list",
-                        scope.name
-                    ));
+            match scope.scope_type {
+                ScopeType::XYScope => {
+                    ui.checkbox(&mut scope.view_x_trace, "x-trace")
+                        .on_hover_text(format!(
+                            "Add an \"x-{}\" trace of the current x-axis view to the trace list",
+                            scope.name
+                        ));
+                    ui.checkbox(&mut scope.view_y_trace, "y-trace")
+                        .on_hover_text(format!(
+                            "Add a \"y-{}\" trace of the current y-axis view to the trace list",
+                            scope.name
+                        ));
+                }
+                ScopeType::XYZScope => {
+                    for (enabled, prefix, axis) in [
+                        (&mut scope.view_x_trace, "x", "x"),
+                        (&mut scope.view_y_trace, "y", "y"),
+                        (&mut scope.view_z_trace, "z", "z"),
+                    ] {
+                        ui.checkbox(enabled, format!("{prefix}-trace"))
+                            .on_hover_text(format!(
+                                "Add a \"{prefix}-{}\" trace of the current {axis}-axis view to the trace list",
+                                scope.name
+                            ));
+                    }
+                }
+                ScopeType::TimeScope => {}
             }
+            ui.checkbox(&mut scope.view_time_trace, "t-trace")
+                .on_hover_text(format!(
+                    "Add a \"t-{}\" trace of the current data-time window to the trace list",
+                    scope.name
+                ));
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
@@ -853,7 +1282,9 @@ impl ScopeSettingsUiPanel {
                 scope.y_axis.auto_fit = true;
                 scope.z_axis.auto_fit = true;
                 if scope.xyz_series.is_empty() {
-                    scope.xyz_series.push(crate::data::scene3d::XyzSeriesBinding::default());
+                    scope
+                        .xyz_series
+                        .push(crate::data::scene3d::XyzSeriesBinding::default());
                 }
             }
         });
@@ -1186,14 +1617,16 @@ impl ScopeSettingsUiPanel {
                                                     // selection; an
                                                     // unselected row edits
                                                     // only itself.
-                                                    let targets: Vec<TraceRef> =
-                                                        if selection.traces.len() > 1
-                                                            && selection.traces.contains(t)
-                                                        {
-                                                            selection.traces.iter().cloned().collect()
-                                                        } else {
-                                                            vec![t.clone()]
-                                                        };
+                                                    let targets: Vec<TraceRef> = if selection
+                                                        .traces
+                                                        .len()
+                                                        > 1
+                                                        && selection.traces.contains(t)
+                                                    {
+                                                        selection.traces.iter().cloned().collect()
+                                                    } else {
+                                                        vec![t.clone()]
+                                                    };
                                                     // In-list rows go through
                                                     // the slot colors (written
                                                     // back to `look.color`
@@ -1201,31 +1634,25 @@ impl ScopeSettingsUiPanel {
                                                     // targets are also written
                                                     // directly so members of
                                                     // other lists update.
-                                                    for (pos, bt) in
-                                                        before.iter().enumerate()
-                                                    {
+                                                    for (pos, bt) in before.iter().enumerate() {
                                                         let Some(bt) = bt else {
                                                             continue;
                                                         };
                                                         if !targets.contains(bt) {
                                                             continue;
                                                         }
-                                                        if let Some(s) =
-                                                            colors.get_mut(pos)
-                                                        {
+                                                        if let Some(s) = colors.get_mut(pos) {
                                                             **s = c;
                                                         }
                                                         if let Some(tr) =
-                                                            traces_collection
-                                                                .get_trace_mut(bt)
+                                                            traces_collection.get_trace_mut(bt)
                                                         {
                                                             tr.look.color = c;
                                                         }
                                                     }
                                                     for tt in &targets {
                                                         if let Some(tr) =
-                                                            traces_collection
-                                                                .get_trace_mut(tt)
+                                                            traces_collection.get_trace_mut(tt)
                                                         {
                                                             tr.look.color = c;
                                                         }
@@ -1257,9 +1684,7 @@ impl ScopeSettingsUiPanel {
                                                 egui::Layout::right_to_left(egui::Align::Center),
                                                 |ui| {
                                                     if ui
-                                                        .small_button(
-                                                            crate::icons::ICON_DELETE,
-                                                        )
+                                                        .small_button(crate::icons::ICON_DELETE)
                                                         .on_hover_text("Remove")
                                                         .clicked()
                                                     {
@@ -1271,9 +1696,7 @@ impl ScopeSettingsUiPanel {
                                                         // itself.
                                                         let targets: Vec<TraceRef> =
                                                             if selection.traces.len() > 1
-                                                                && selection
-                                                                    .traces
-                                                                    .contains(t)
+                                                                && selection.traces.contains(t)
                                                             {
                                                                 selection
                                                                     .traces
@@ -1709,9 +2132,7 @@ impl ScopeSettingsUiPanel {
                                                             // X cell of every pair whose
                                                             // X is selected.
                                                             if selection.traces.len() > 1
-                                                                && selection
-                                                                    .traces
-                                                                    .contains(t)
+                                                                && selection.traces.contains(t)
                                                             {
                                                                 removed_x.extend(
                                                                     selection
@@ -1782,9 +2203,7 @@ impl ScopeSettingsUiPanel {
                                                             .clicked()
                                                         {
                                                             if selection.traces.len() > 1
-                                                                && selection
-                                                                    .traces
-                                                                    .contains(t)
+                                                                && selection.traces.contains(t)
                                                             {
                                                                 removed_y.extend(
                                                                     selection
@@ -2012,10 +2431,7 @@ impl ScopeSettingsUiPanel {
         let scope_id = scope.id;
         ui.horizontal(|ui| {
             if ui
-                .add(
-                    egui::Label::new(ICON_EXPAND_MORE.codepoint)
-                        .sense(egui::Sense::click()),
-                )
+                .add(egui::Label::new(ICON_EXPAND_MORE.codepoint).sense(egui::Sense::click()))
                 .on_hover_text("Expand scope")
                 .clicked()
             {
@@ -2274,7 +2690,34 @@ impl ScopeSettingsUiPanel {
                 }
             }
             ScopeType::XYZScope => {
-                Self::render_xyz_scope_editor(ui, scope, traces_collection, &mut scope_changed);
+                // Pin the four-column trace grid the same way as the XY pair
+                // list so cell widths cannot feed back into sidebar width.
+                let target_w = self
+                    .last_time_scope_width
+                    .get(&scope.id)
+                    .copied()
+                    .unwrap_or_else(|| ui.available_width())
+                    .min(ui.available_width());
+                self.last_time_scope_width.insert(scope.id, target_w);
+                let mut xyz_dropped = None;
+                ui.allocate_ui(egui::vec2(target_w, 0.0), |ui| {
+                    ui.set_width(target_w);
+                    xyz_dropped = Self::render_xyz_scope_editor(
+                        ui,
+                        scope,
+                        traces_collection,
+                        global_dragging,
+                        &mut scope_changed,
+                    );
+                });
+                if let Some((_, dropped)) = xyz_dropped {
+                    if let Some(src) = dropped.origin_scope_id {
+                        if src != scope.id {
+                            resp.moved_from_scope = Some((src, dropped.trace_refs()));
+                        }
+                    }
+                    selection.clear();
+                }
             }
         }
 
@@ -2363,15 +2806,71 @@ mod tests {
     }
 
     #[test]
+    fn xyz_drop_fills_xyz_then_optional_color_and_next_row() {
+        let mut series = Vec::new();
+        let traces = TracesCollection::default();
+        ScopeSettingsUiPanel::apply_xyz_drop(
+            &mut series,
+            0,
+            XyzCell::X,
+            &trace_payload(&["x", "y", "z", "c", "x2"]),
+            &traces,
+        );
+
+        assert_eq!(series.len(), 2);
+        assert!(matches!(&series[0].x, Axis3DSource::Trace(t) if t == &tref("x")));
+        assert!(matches!(&series[0].y, Axis3DSource::Trace(t) if t == &tref("y")));
+        assert!(matches!(&series[0].z, Axis3DSource::Trace(t) if t == &tref("z")));
+        assert!(matches!(&series[0].color, Color3DSource::Trace(t) if t == &tref("c")));
+        assert!(matches!(&series[1].x, Axis3DSource::Trace(t) if t == &tref("x2")));
+        assert!(matches!(series[1].color, Color3DSource::Fixed));
+    }
+
+    #[test]
+    fn xyz_drop_on_color_cell_is_optional_and_continues_on_next_row() {
+        let mut series = vec![XyzSeriesBinding::default()];
+        let traces = TracesCollection::default();
+        ScopeSettingsUiPanel::apply_xyz_drop(
+            &mut series,
+            0,
+            XyzCell::Color,
+            &trace_payload(&["c", "x"]),
+            &traces,
+        );
+
+        assert!(matches!(series[0].x, Axis3DSource::None));
+        assert!(matches!(&series[0].color, Color3DSource::Trace(t) if t == &tref("c")));
+        assert!(matches!(&series[1].x, Axis3DSource::Trace(t) if t == &tref("x")));
+    }
+
+    #[test]
+    fn xyz_drop_moves_trace_out_of_old_cell() {
+        let mut series = vec![
+            XyzSeriesBinding::xyz_traces("a", "b", "c"),
+            XyzSeriesBinding::xyz_traces("x", "y", "z"),
+        ];
+        let traces = TracesCollection::default();
+        ScopeSettingsUiPanel::apply_xyz_drop(
+            &mut series,
+            0,
+            XyzCell::Color,
+            &trace_payload(&["x"]),
+            &traces,
+        );
+
+        assert!(matches!(&series[0].color, Color3DSource::Trace(t) if t == &tref("x")));
+        assert!(matches!(series[1].x, Axis3DSource::None));
+        assert!(matches!(&series[1].y, Axis3DSource::Trace(t) if t == &tref("y")));
+    }
+
+    #[test]
     fn shift_select_range_spans_anchor_to_click() {
         let key = TraceListKey::Table;
         let ordered = ["a", "b", "c", "d"]
             .iter()
             .map(|n| tref(n))
             .collect::<Vec<_>>();
-        let set = |names: &[&str]| -> HashSet<TraceRef> {
-            names.iter().map(|n| tref(n)).collect()
-        };
+        let set = |names: &[&str]| -> HashSet<TraceRef> { names.iter().map(|n| tref(n)).collect() };
         let mut sel = TraceSelection::default();
         // Plain click selects one row and anchors the range.
         sel.click(key, tref("b"));

@@ -324,6 +324,7 @@ pub struct XyzRenderOutput {
 
 fn hash_axis_source(hasher: &mut DefaultHasher, axis: &Axis3DSource) {
     match axis {
+        Axis3DSource::None => 0u8.hash(hasher),
         Axis3DSource::Trace(t) => {
             1u8.hash(hasher);
             t.as_str().hash(hasher);
@@ -1281,55 +1282,102 @@ pub fn render_xyz_scope(
         draw_overlays(&mut backend, data, traces, &mut overlay_entries);
     }
 
-    // Compact legend. Kept CPU-cheap: no hit testing and no scrolling in the
-    // 3D MVP; the full traces sidebar remains the primary control surface.
+    let scene_has_color_bounds = scene.color_bounds.is_some();
+    let first_surface_error = scene.surface_errors.first().cloned();
+
+    // Interactive legend. This reuses the normal scope legend overlay so XYZ
+    // rows behave like XY rows: click toggles visibility and Alt-click
+    // isolates. Series/surface visibility is authoritative on their
+    // definitions; measurement/marker overlay ids use `legend_hidden_items`.
     if data.show_legend && !data.force_hide_legend {
-        let mut y = rect.top() + 8.0;
-        for line in scene.lines.iter().take(16) {
-            let pos = egui::pos2(rect.left() + 10.0, y + 5.0);
-            painter.line_segment(
-                [pos, pos + egui::vec2(16.0, 0.0)],
-                egui::Stroke::new(line.look.width.max(1.5), line.look.color),
-            );
-            painter.text(
-                pos + egui::vec2(22.0, 0.0),
-                egui::Align2::LEFT_CENTER,
-                &line.label,
-                font.clone(),
-                text_color,
-            );
-            y += 16.0;
+        let mut legend_entries = Vec::new();
+        for (idx, series) in data.xyz_series.iter().enumerate() {
+            legend_entries.push(crate::panels::scope_legend::LegendEntryData {
+                id: crate::panels::scope_legend::xyz_series_item_id(idx),
+                label: crate::data::scene3d::xyz_series_label(series),
+                color: series.look.color,
+                member_ids: Vec::new(),
+                parent: None,
+            });
         }
-        for surface in scene.surfaces.iter().take(6) {
-            painter.text(
-                egui::pos2(rect.left() + 10.0, y + 5.0),
-                egui::Align2::LEFT_CENTER,
-                format!("mesh: {}", surface.label),
-                font.clone(),
-                text_color,
-            );
-            y += 16.0;
+        for (idx, surface) in data.surfaces3d.iter().enumerate() {
+            legend_entries.push(crate::panels::scope_legend::LegendEntryData {
+                id: crate::panels::scope_legend::xyz_surface_item_id(idx),
+                label: format!("mesh: {}", surface.name),
+                color: sample_colormap(data.color_axis.colormap, 0.65),
+                member_ids: Vec::new(),
+                parent: None,
+            });
         }
-        for entry in overlay_entries.iter().take(8) {
-            let pos = egui::pos2(rect.left() + 10.0, y + 5.0);
-            painter.circle_filled(pos, 3.0, entry.color);
-            painter.text(
-                pos + egui::vec2(8.0, 0.0),
-                egui::Align2::LEFT_CENTER,
-                &entry.label,
-                font.clone(),
-                text_color,
+        legend_entries.extend(overlay_entries.iter().cloned());
+
+        let entry_count = legend_entries.len();
+        let legend_result =
+            crate::panels::scope_legend::render_scope_legend(
+                ui,
+                rect,
+                data.legend_position,
+                &legend_entries,
+                data.id,
+                |id| {
+                    if let Some((idx, _)) = data.xyz_series.iter().enumerate().find(|(idx, _)| {
+                        crate::panels::scope_legend::xyz_series_item_id(*idx) == *id
+                    }) {
+                        return !data.xyz_series[idx].visible;
+                    }
+                    if let Some((idx, _)) = data.surfaces3d.iter().enumerate().find(|(idx, _)| {
+                        crate::panels::scope_legend::xyz_surface_item_id(*idx) == *id
+                    }) {
+                        return !data.surfaces3d[idx].visible;
+                    }
+                    data.legend_hidden_items.contains(id)
+                },
             );
-            y += 16.0;
+
+        if let Some(result) = legend_result {
+            let mut changed = false;
+            for (idx, series) in data.xyz_series.iter_mut().enumerate() {
+                let visible = !result
+                    .hidden_items
+                    .contains(&crate::panels::scope_legend::xyz_series_item_id(idx));
+                if series.visible != visible {
+                    series.visible = visible;
+                    changed = true;
+                }
+            }
+            for (idx, surface) in data.surfaces3d.iter_mut().enumerate() {
+                let visible = !result
+                    .hidden_items
+                    .contains(&crate::panels::scope_legend::xyz_surface_item_id(idx));
+                if surface.visible != visible {
+                    surface.visible = visible;
+                    changed = true;
+                }
+            }
+            if changed {
+                data.scene3d_cache = None;
+                ui.ctx().request_repaint();
+            }
+            data.legend_hidden_items = result.hidden_items.iter().copied().collect();
+            data.legend_overlay_rect = result
+                .rect
+                .map(|r| [r.left(), r.top(), r.right(), r.bottom()]);
+            data.legend_entry_count = entry_count;
+        } else {
+            data.legend_overlay_rect = None;
+            data.legend_entry_count = 0;
         }
+    } else {
+        data.legend_overlay_rect = None;
+        data.legend_entry_count = 0;
     }
 
-    if data.color_axis.enabled && scene.color_bounds.is_some() {
+    if data.color_axis.enabled && scene_has_color_bounds {
         draw_colorbar(&painter, rect, &data.color_axis, font, text_color);
     }
 
     // Surface expression errors are visible but non-fatal.
-    if let Some((name, err)) = scene.surface_errors.first() {
+    if let Some((name, err)) = first_surface_error.as_ref() {
         painter.text(
             egui::pos2(rect.left() + 8.0, rect.bottom() - 8.0),
             egui::Align2::LEFT_BOTTOM,

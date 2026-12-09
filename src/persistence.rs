@@ -467,6 +467,7 @@ impl ThresholdSerde {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Axis3DSourceSerde {
+    None,
     Trace { trace: String },
     Time,
     Index,
@@ -476,6 +477,7 @@ pub enum Axis3DSourceSerde {
 impl From<&Axis3DSource> for Axis3DSourceSerde {
     fn from(src: &Axis3DSource) -> Self {
         match src {
+            Axis3DSource::None => Self::None,
             Axis3DSource::Trace(t) => Self::Trace { trace: t.0.clone() },
             Axis3DSource::Time => Self::Time,
             Axis3DSource::Index => Self::Index,
@@ -487,6 +489,7 @@ impl From<&Axis3DSource> for Axis3DSourceSerde {
 impl From<Axis3DSourceSerde> for Axis3DSource {
     fn from(src: Axis3DSourceSerde) -> Self {
         match src {
+            Axis3DSourceSerde::None => Self::None,
             Axis3DSourceSerde::Trace { trace } => Self::Trace(TraceRef(trace)),
             Axis3DSourceSerde::Time => Self::Time,
             Axis3DSourceSerde::Index => Self::Index,
@@ -926,6 +929,12 @@ pub struct ScopeStateSerde {
     /// XY scopes only: emit a `y-<scope>` view-bounds trace each frame.
     #[serde(default)]
     pub view_y_trace: bool,
+    /// XYZ scopes only: emit a `z-<scope>` view-bounds trace each frame.
+    #[serde(default)]
+    pub view_z_trace: bool,
+    /// Emit a `t-<scope>` data-time-window trace each frame.
+    #[serde(default)]
+    pub view_time_trace: bool,
 }
 
 impl From<&ScopeData> for ScopeStateSerde {
@@ -965,6 +974,8 @@ impl From<&ScopeData> for ScopeStateSerde {
             zoom_mode: crate::panels::scope_ui::ZoomMode::default(),
             view_x_trace: s.view_x_trace,
             view_y_trace: s.view_y_trace,
+            view_z_trace: s.view_z_trace,
+            view_time_trace: s.view_time_trace,
         }
     }
 }
@@ -1030,6 +1041,8 @@ impl ScopeStateSerde {
         scope.pause_on_click = self.pause_on_click;
         scope.view_x_trace = self.view_x_trace;
         scope.view_y_trace = self.view_y_trace;
+        scope.view_z_trace = self.view_z_trace;
+        scope.view_time_trace = self.view_time_trace;
     }
 
     /// Apply stored settings to a full scope panel, including UI-only state.
@@ -1347,6 +1360,8 @@ impl Default for AppStateSerde {
                 xy_pairs: Vec::new(),
                 view_x_trace: false,
                 view_y_trace: false,
+                view_z_trace: false,
+                view_time_trace: false,
             }],
             scope_layout: None,
             panels: Vec::new(),

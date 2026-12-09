@@ -190,6 +190,144 @@ fn view_trace_math_recomputes_on_bounds_change() {
 }
 
 #[test]
+fn xyz_view_traces_track_spatial_axes() {
+    let mut bed = make_test_bed();
+    {
+        let s = scope_mut(&mut bed, 0);
+        s.scope_type = ScopeType::XYZScope;
+        s.name = "XYZView".to_string();
+        s.x_axis.bounds = (-2.0, 4.0);
+        s.y_axis.bounds = (10.0, 20.0);
+        s.z_axis.bounds = (-1.0, 1.0);
+        s.x_axis.auto_fit = false;
+        s.y_axis.auto_fit = false;
+        s.z_axis.auto_fit = false;
+        s.view_x_trace = true;
+        s.view_y_trace = true;
+        s.view_z_trace = true;
+    }
+    steps(&mut bed, 3);
+
+    let traces = &bed.harness.state().traces_data;
+    for (name, lo, hi) in [
+        ("x-XYZView", -2.0, 4.0),
+        ("y-XYZView", 10.0, 20.0),
+        ("z-XYZView", -1.0, 1.0),
+    ] {
+        let pts = traces
+            .get_points(&TraceRef(name.into()), false)
+            .unwrap_or_else(|| panic!("{name} should exist"));
+        assert_eq!(pts.len(), 512);
+        assert_eq!(pts[0], [lo, lo]);
+        assert_eq!(*pts.back().unwrap(), [hi, hi]);
+    }
+}
+
+#[test]
+fn time_view_trace_tracks_data_time_window() {
+    let mut bed = make_test_bed();
+    feed_spec(
+        &bed,
+        "input",
+        &SignalSpec::Constant { v: 1.0 },
+        100,
+        100.0,
+        1000.0,
+    );
+    {
+        let s = scope_mut(&mut bed, 0);
+        s.scope_type = ScopeType::XYZScope;
+        s.name = "TView".to_string();
+        s.time_window = 0.5;
+        s.view_time_trace = true;
+    }
+    steps(&mut bed, 4);
+
+    let pts = bed
+        .harness
+        .state()
+        .traces_data
+        .get_points(&TraceRef("t-TView".into()), false)
+        .expect("time view trace should exist");
+    assert_eq!(pts.len(), 512);
+    let latest = 1000.0 + 99.0 / 100.0;
+    assert!((pts[0][0] - (latest - 0.5)).abs() < 1e-6);
+    assert!((pts.back().unwrap()[0] - latest).abs() < 1e-6);
+    assert_eq!(pts[0][0], pts[0][1]);
+}
+
+#[test]
+fn xyz_and_time_view_flags_roundtrip_serde() {
+    use liveplot::persistence::ScopeStateSerde;
+
+    let mut bed = make_test_bed();
+    {
+        let s = scope_mut(&mut bed, 0);
+        s.scope_type = ScopeType::XYZScope;
+        s.view_z_trace = true;
+        s.view_time_trace = true;
+    }
+    let state = ScopeStateSerde::from(scope(&bed, 0));
+    assert!(state.view_z_trace && state.view_time_trace);
+
+    let mut restored = ScopeData::default();
+    state.apply_to(&mut restored);
+    assert!(restored.view_z_trace && restored.view_time_trace);
+}
+
+#[test]
+fn xyz_view_axis_feeds_computed_math_line() {
+    use liveplot::data::math::{MathKind, MathTrace};
+    use liveplot::data::scene3d::{
+        build_line_instance, Axis3DSource, Color3DSource, XyzSeriesBinding,
+    };
+    use liveplot::panels::MathPanel;
+
+    let mut bed = make_test_bed();
+    {
+        let s = scope_mut(&mut bed, 0);
+        s.scope_type = ScopeType::XYZScope;
+        s.name = "Math3D".to_string();
+        s.x_axis.bounds = (-2.0, 2.0);
+        s.x_axis.auto_fit = false;
+        s.view_x_trace = true;
+        s.xyz_series.push(XyzSeriesBinding {
+            x: Axis3DSource::Trace(TraceRef("x-Math3D".into())),
+            y: Axis3DSource::Trace(TraceRef("sinX".into())),
+            z: Axis3DSource::Constant(0.0),
+            color: Color3DSource::Fixed,
+            ..Default::default()
+        });
+    }
+    {
+        let mp = find_panel_mut::<MathPanel>(&mut bed).unwrap();
+        mp.set_math_traces(vec![MathTrace::new(
+            TraceRef("sinX".into()),
+            MathKind::Formula {
+                expr: "sin({x-Math3D})".into(),
+            },
+        )]);
+    }
+    steps(&mut bed, 4);
+
+    let scope = scope(&bed, 0);
+    let line = build_line_instance(
+        &scope.xyz_series[0],
+        &bed.harness.state().traces_data,
+        false,
+    )
+    .expect("published x axis + math output should form an XYZ line");
+    assert_eq!(line.positions.len(), 512);
+    let x0 = line.positions[0][0];
+    assert!((x0 + 2.0).abs() < 1e-9);
+    assert!((line.positions[0][1] - x0.sin()).abs() < 1e-9);
+    assert_eq!(line.positions[0][2], 0.0);
+    let x1 = line.positions.last().unwrap()[0];
+    assert!((x1 - 2.0).abs() < 1e-9);
+    assert!((line.positions.last().unwrap()[1] - x1.sin()).abs() < 1e-9);
+}
+
+#[test]
 fn scopes_have_independent_state() {
     let mut bed = make_test_bed();
     bed.harness.state_mut().liveplot_panel.add_scope();

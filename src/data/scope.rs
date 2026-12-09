@@ -346,12 +346,18 @@ pub struct ScopeData {
     /// instead of the primary (first) scope.  Managed by
     /// `LiveplotPanel::set_default_scope`; at most one scope should have it set.
     pub is_default_target: bool,
-    /// XY scopes only: emit a `x-<scope>` trace holding the current x-axis
-    /// view bounds as identity samples each frame.
+    /// Emit an `x-<scope>` trace holding the current x-axis view bounds as
+    /// identity samples each frame (XY and XYZ scopes).
     pub view_x_trace: bool,
-    /// XY scopes only: emit a `y-<scope>` trace holding the current y-axis
-    /// view bounds as identity samples each frame.
+    /// Emit a `y-<scope>` trace holding the current y-axis view bounds as
+    /// identity samples each frame (XY and XYZ scopes).
     pub view_y_trace: bool,
+    /// Emit a `z-<scope>` trace holding the current z-axis view bounds as
+    /// identity samples each frame (XYZ scopes).
+    pub view_z_trace: bool,
+    /// Emit a `t-<scope>` trace holding the current data-time window as
+    /// identity samples each frame. Math traces can use it as a time axis.
+    pub view_time_trace: bool,
     /// Set to `true` when a trace/datafield is dropped on this scope's plot
     /// area so the parent can promote it to the default target for future
     /// traces (`LiveplotPanel::sync_default_scope_target`).
@@ -418,6 +424,8 @@ impl Default for ScopeData {
             is_default_target: false,
             view_x_trace: false,
             view_y_trace: false,
+            view_z_trace: false,
+            view_time_trace: false,
             wants_default_target: false,
             cached_y_fit_key: None,
             cached_x_fit_key: None,
@@ -440,7 +448,7 @@ impl ScopeData {
         for series in self.xyz_series.iter_mut() {
             for axis in [&mut series.x, &mut series.y, &mut series.z] {
                 if matches!(axis, crate::data::scene3d::Axis3DSource::Trace(t) if t == trace) {
-                    *axis = crate::data::scene3d::Axis3DSource::Constant(0.0);
+                    *axis = crate::data::scene3d::Axis3DSource::None;
                 }
             }
             if matches!(&series.color, crate::data::scene3d::Color3DSource::Trace(t) if t == trace)
@@ -459,15 +467,61 @@ impl ScopeData {
         names: impl IntoIterator<Item = TraceRef>,
         traces: &TracesCollection,
     ) {
-        let mut added = false;
+        let mut added_names = Vec::new();
         for n in names {
             if !self.trace_order.iter().any(|t| t == &n) {
-                self.trace_order.push(n);
-                added = true;
+                self.trace_order.push(n.clone());
+                added_names.push(n);
             }
         }
-        if added && self.scope_type == ScopeType::XYScope {
-            self.rebuild_xy_pairs_from_trace_order(traces);
+        if added_names.is_empty() {
+            return;
+        }
+        match self.scope_type {
+            ScopeType::XYScope => self.rebuild_xy_pairs_from_trace_order(traces),
+            ScopeType::XYZScope => {
+                // Fill XYZ rows in spatial-column order (x, y, z), creating a
+                // new row when the existing rows are complete. Color remains
+                // optional/fixed and is assigned explicitly in the four-column
+                // XYZ grid rather than implicitly here.
+                for name in added_names {
+                    if self
+                        .xyz_series
+                        .iter()
+                        .any(|series| series.uses_trace(&name))
+                    {
+                        continue;
+                    }
+                    let mut placed = false;
+                    for series in self.xyz_series.iter_mut() {
+                        if matches!(series.x, crate::data::scene3d::Axis3DSource::None) {
+                            series.x = crate::data::scene3d::Axis3DSource::Trace(name.clone());
+                            placed = true;
+                            break;
+                        }
+                        if matches!(series.y, crate::data::scene3d::Axis3DSource::None) {
+                            series.y = crate::data::scene3d::Axis3DSource::Trace(name.clone());
+                            placed = true;
+                            break;
+                        }
+                        if matches!(series.z, crate::data::scene3d::Axis3DSource::None) {
+                            series.z = crate::data::scene3d::Axis3DSource::Trace(name.clone());
+                            placed = true;
+                            break;
+                        }
+                    }
+                    if !placed {
+                        let mut series = crate::data::scene3d::XyzSeriesBinding {
+                            look: TraceLook::new(self.xyz_series.len()),
+                            ..Default::default()
+                        };
+                        series.x = crate::data::scene3d::Axis3DSource::Trace(name);
+                        self.xyz_series.push(series);
+                    }
+                }
+                self.scene3d_cache = None;
+            }
+            ScopeType::TimeScope => {}
         }
     }
 
@@ -965,6 +1019,7 @@ impl ScopeData {
         self.x_axis.auto_fit = true;
         self.y_axis.auto_fit = true;
         self.z_axis.auto_fit = true;
+        self.color_axis.auto_fit = true;
         self.xyz_stable_bounds = None;
         self.xyz_stable_color_bounds = None;
         self.camera3d = Default::default();
