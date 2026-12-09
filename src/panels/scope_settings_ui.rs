@@ -1,4 +1,8 @@
 use crate::data::data::LivePlotRequests;
+use crate::data::scene3d::{
+    Axis3DSource, Color3DSource, Surface3DDef, SurfaceGeometry3D, SurfaceTimeMode3D,
+    XyzSeriesBinding,
+};
 use crate::data::scope::{AxisType, LegendPosition, ScopeData, ScopeType, TimeFormat, ValueFormat};
 use crate::data::trace_look::TraceLook;
 use crate::data::traces::TraceRef;
@@ -261,6 +265,299 @@ fn trace_tooltip(traces_collection: &TracesCollection, trace: &TraceRef) -> Stri
 }
 
 impl ScopeSettingsUiPanel {
+
+    fn axis3d_to_text(axis: &Axis3DSource) -> String {
+        match axis {
+            Axis3DSource::Trace(t) => t.0.clone(),
+            Axis3DSource::Time => "t".to_string(),
+            Axis3DSource::Index => "index".to_string(),
+            Axis3DSource::Constant(v) => format!("{v}"),
+        }
+    }
+
+    fn axis3d_from_text(text: &str) -> Axis3DSource {
+        let trimmed = text.trim();
+        match trimmed {
+            "" => Axis3DSource::Constant(0.0),
+            "t" | "time" => Axis3DSource::Time,
+            "index" | "i" => Axis3DSource::Index,
+            _ => {
+                if let Ok(v) = trimmed.parse::<f64>() {
+                    Axis3DSource::Constant(v)
+                } else {
+                    Axis3DSource::Trace(TraceRef::new(trimmed))
+                }
+            }
+        }
+    }
+
+    fn color3d_to_text(color: &Color3DSource) -> String {
+        match color {
+            Color3DSource::Fixed => "fixed".to_string(),
+            Color3DSource::Z => "z".to_string(),
+            Color3DSource::Time => "t".to_string(),
+            Color3DSource::Trace(t) => t.0.clone(),
+            Color3DSource::Constant(v) => format!("{v}"),
+            Color3DSource::Expression(expr) => format!("expr:{expr}"),
+        }
+    }
+
+    fn color3d_from_text(text: &str) -> Color3DSource {
+        let trimmed = text.trim();
+        match trimmed {
+            "" | "fixed" | "none" => Color3DSource::Fixed,
+            "z" => Color3DSource::Z,
+            "t" | "time" => Color3DSource::Time,
+            _ if trimmed.starts_with("expr:") => {
+                Color3DSource::Expression(trimmed.trim_start_matches("expr:").to_string())
+            }
+            _ => {
+                if let Ok(v) = trimmed.parse::<f64>() {
+                    Color3DSource::Constant(v)
+                } else {
+                    Color3DSource::Trace(TraceRef::new(trimmed))
+                }
+            }
+        }
+    }
+
+    fn edit_axis3d(ui: &mut Ui, label: &str, axis: &mut Axis3DSource, width: f32) -> bool {
+        let mut text = Self::axis3d_to_text(axis);
+        ui.label(label);
+        let response = ui.add(
+            egui::TextEdit::singleline(&mut text)
+                .desired_width(width)
+                .hint_text("trace, t, index, number"),
+        );
+        if response.changed() {
+            *axis = Self::axis3d_from_text(&text);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Minimal-but-complete XYZ content editor. Text fields intentionally use
+    /// a compact grammar so all bindings remain editable even before traces
+    /// arrive: axis fields accept `trace-name`, `t`, `index`, or a number;
+    /// color accepts `fixed`, `z`, `t`, a number, a trace name, or
+    /// `expr:<formula>`.
+    fn render_xyz_scope_editor(
+        ui: &mut Ui,
+        scope: &mut ScopeData,
+        traces_collection: &TracesCollection,
+        scope_changed: &mut bool,
+    ) {
+        ui.label(
+            egui::RichText::new("XYZ series")
+                .strong()
+                .color(ui.visuals().text_color()),
+        );
+        let mut remove_series = None;
+        for idx in 0..scope.xyz_series.len() {
+            let series = &mut scope.xyz_series[idx];
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut series.visible, "");
+                ui.label(format!("{}.", idx + 1));
+                ui.label("Label:");
+                if ui
+                    .add(egui::TextEdit::singleline(&mut series.label).desired_width(90.0))
+                    .changed()
+                {
+                    *scope_changed = true;
+                }
+                if ui.button(ICON_DELETE.codepoint).clicked() {
+                    remove_series = Some(idx);
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                *scope_changed |= Self::edit_axis3d(ui, "X", &mut series.x, 86.0);
+                *scope_changed |= Self::edit_axis3d(ui, "Y", &mut series.y, 86.0);
+                *scope_changed |= Self::edit_axis3d(ui, "Z", &mut series.z, 86.0);
+            });
+            ui.horizontal_wrapped(|ui| {
+                let mut color_text = Self::color3d_to_text(&series.color);
+                ui.label("Color:");
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut color_text)
+                            .desired_width(130.0)
+                            .hint_text("fixed,z,t,trace,number,expr:…"),
+                    )
+                    .changed()
+                {
+                    series.color = Self::color3d_from_text(&color_text);
+                    *scope_changed = true;
+                }
+                ui.label("Width:");
+                if ui
+                    .add(egui::DragValue::new(&mut series.look.width).range(0.5..=12.0).speed(0.1))
+                    .changed()
+                {
+                    *scope_changed = true;
+                }
+                ui.label("Max pts:");
+                if ui
+                    .add(egui::DragValue::new(&mut series.max_render_points).range(32..=100_000))
+                    .changed()
+                {
+                    *scope_changed = true;
+                }
+                let missing = [&series.x, &series.y, &series.z]
+                    .iter()
+                    .filter_map(|axis| match axis {
+                        Axis3DSource::Trace(t) if traces_collection.get_trace(t).is_none() => {
+                            Some(t.0.clone())
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                if !missing.is_empty() {
+                    ui.label(
+                        egui::RichText::new("pending")
+                            .small()
+                            .color(ui.visuals().warn_fg_color),
+                    )
+                    .on_hover_text(format!("Waiting for: {}", missing.join(", ")));
+                }
+            });
+            ui.separator();
+        }
+        if let Some(idx) = remove_series {
+            scope.xyz_series.remove(idx);
+            *scope_changed = true;
+        }
+        if ui.button("Add XYZ series").clicked() {
+            scope.xyz_series.push(XyzSeriesBinding {
+                look: TraceLook::new(scope.xyz_series.len()),
+                ..Default::default()
+            });
+            *scope_changed = true;
+        }
+
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new("Math surfaces").strong());
+            ui.checkbox(&mut scope.color_axis.enabled, "Color axis");
+            ui.checkbox(&mut scope.color_axis.auto_fit, "Auto color fit");
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Color min/max:");
+            if ui
+                .add(egui::DragValue::new(&mut scope.color_axis.bounds.0).speed(0.1))
+                .changed()
+            {
+                scope.color_axis.auto_fit = false;
+                *scope_changed = true;
+            }
+            if ui
+                .add(egui::DragValue::new(&mut scope.color_axis.bounds.1).speed(0.1))
+                .changed()
+            {
+                scope.color_axis.auto_fit = false;
+                *scope_changed = true;
+            }
+        });
+
+        let mut remove_surface = None;
+        for idx in 0..scope.surfaces3d.len() {
+            let surface = &mut scope.surfaces3d[idx];
+            egui::CollapsingHeader::new(format!("Surface {}: {}", idx + 1, surface.name))
+                .id_salt(("xyz_surface", scope.id, idx))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.checkbox(&mut surface.visible, "Visible");
+                        ui.label("Name:");
+                        *scope_changed |= ui
+                            .add(egui::TextEdit::singleline(&mut surface.name).desired_width(100.0))
+                            .changed();
+                        if ui.button(ICON_DELETE.codepoint).clicked() {
+                            remove_surface = Some(idx);
+                        }
+                    });
+                    for (label, expr) in [
+                        ("x(u,v,t)", &mut surface.x_expr),
+                        ("y(u,v,t)", &mut surface.y_expr),
+                        ("z(u,v,t)", &mut surface.z_expr),
+                        ("color", &mut surface.color_expr),
+                    ] {
+                        ui.horizontal(|ui| {
+                            ui.label(label);
+                            *scope_changed |= ui
+                                .add(egui::TextEdit::singleline(expr).desired_width(260.0))
+                                .changed();
+                        });
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Rows/cols:");
+                        *scope_changed |= ui
+                            .add(egui::DragValue::new(&mut surface.rows).range(2..=256))
+                            .changed();
+                        *scope_changed |= ui
+                            .add(egui::DragValue::new(&mut surface.cols).range(2..=256))
+                            .changed();
+                        ui.label("u:");
+                        *scope_changed |= ui
+                            .add(egui::DragValue::new(&mut surface.u_range.0).speed(0.1))
+                            .changed();
+                        *scope_changed |= ui
+                            .add(egui::DragValue::new(&mut surface.u_range.1).speed(0.1))
+                            .changed();
+                        ui.label("v:");
+                        *scope_changed |= ui
+                            .add(egui::DragValue::new(&mut surface.v_range.0).speed(0.1))
+                            .changed();
+                        *scope_changed |= ui
+                            .add(egui::DragValue::new(&mut surface.v_range.1).speed(0.1))
+                            .changed();
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Mode:");
+                        let mut mode = surface.time_mode;
+                        ui.selectable_value(&mut mode, SurfaceTimeMode3D::Static, "static uv");
+                        ui.selectable_value(&mut mode, SurfaceTimeMode3D::Rolling, "rolling time");
+                        ui.selectable_value(&mut mode, SurfaceTimeMode3D::Snapshots, "time snapshots");
+                        if mode != surface.time_mode {
+                            surface.time_mode = mode;
+                            // Natural defaults for the three xy-time interpretations;
+                            // users can still override the draw style below.
+                            surface.geometry = match mode {
+                                SurfaceTimeMode3D::Snapshots => SurfaceGeometry3D::RowLines,
+                                _ => SurfaceGeometry3D::Mesh,
+                            };
+                            *scope_changed = true;
+                        }
+                        ui.label("Draw:");
+                        let mut geometry = surface.geometry;
+                        ui.selectable_value(&mut geometry, SurfaceGeometry3D::Mesh, "mesh");
+                        ui.selectable_value(&mut geometry, SurfaceGeometry3D::RowLines, "row lines");
+                        if geometry != surface.geometry {
+                            surface.geometry = geometry;
+                            *scope_changed = true;
+                        }
+                        ui.label(if mode == SurfaceTimeMode3D::Snapshots {
+                            "snapshot dt:"
+                        } else {
+                            "time window:"
+                        });
+                        *scope_changed |= ui
+                            .add(egui::DragValue::new(&mut surface.time_window).speed(0.1).range(0.0..=1e9))
+                            .changed();
+                    });
+                    ui.small(
+                        "Variables: u,v,t,x,y,z; traces {name}; at({trace},time); vector elements at_elem({vector},u,t)",
+                    );
+                });
+        }
+        if let Some(idx) = remove_surface {
+            scope.surfaces3d.remove(idx);
+            *scope_changed = true;
+        }
+        if ui.button("Add math surface").clicked() {
+            scope.surfaces3d.push(Surface3DDef::default());
+            *scope_changed = true;
+        }
+    }
     fn render_scope_settings(
         &mut self,
         ui: &mut Ui,
@@ -472,6 +769,27 @@ impl ScopeSettingsUiPanel {
                 scope.y_axis.name = None;
                 scope.x_axis.show_label = true;
                 scope.y_axis.show_label = true;
+            }
+
+            let xyz_sel = scope.scope_type == ScopeType::XYZScope;
+            if ui
+                .selectable_label(xyz_sel, "XYZ-Scope")
+                .on_hover_text("3D lines and math surfaces")
+                .clicked()
+            {
+                scope.scope_type = ScopeType::XYZScope;
+                scope.x_axis.axis_type = AxisType::Value(ValueFormat::default());
+                scope.y_axis.axis_type = AxisType::Value(ValueFormat::default());
+                scope.z_axis.axis_type = AxisType::Value(ValueFormat::default());
+                scope.x_axis.show_label = true;
+                scope.y_axis.show_label = true;
+                scope.z_axis.show_label = true;
+                scope.x_axis.auto_fit = true;
+                scope.y_axis.auto_fit = true;
+                scope.z_axis.auto_fit = true;
+                if scope.xyz_series.is_empty() {
+                    scope.xyz_series.push(crate::data::scene3d::XyzSeriesBinding::default());
+                }
             }
         });
 
@@ -1721,6 +2039,7 @@ impl ScopeSettingsUiPanel {
                 ScopeType::TimeScope => {
                     scope.rebuild_trace_order_from_xy_pairs();
                 }
+                ScopeType::XYZScope => {}
             }
             Self::reorder_trace_order_pairs_first(scope);
         }
@@ -1888,6 +2207,9 @@ impl ScopeSettingsUiPanel {
                         }
                     }
                 }
+            }
+            ScopeType::XYZScope => {
+                Self::render_xyz_scope_editor(ui, scope, traces_collection, &mut scope_changed);
             }
         }
 

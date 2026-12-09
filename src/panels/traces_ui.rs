@@ -1327,6 +1327,7 @@ impl TracesPanel {
                 match scope.scope_type {
                     ScopeType::TimeScope => scope.fit_y_bounds(&*data.traces, false),
                     ScopeType::XYScope => scope.fit_bounds(&*data.traces, false),
+                    ScopeType::XYZScope => scope.fit_bounds(&*data.traces, false),
                 }
             }
 

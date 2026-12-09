@@ -25,6 +25,10 @@ pub use controllers::{
     UiActionController, WindowController, WindowInfo,
 };
 pub use data::marker::Marker;
+pub use data::scene3d::{
+    Axis3DSource, Camera3DState, Color3DSource, ColorAxisSettings, ColorMap3D, Scene3D,
+    Surface3DDef, SurfaceGeometry3D, SurfaceTimeMode3D, XyzSeriesBinding,
+};
 pub use data::scope::ScopeType;
 pub use data::traces::TraceRef;
 pub use events::{

@@ -1,5 +1,6 @@
 //! Scope data: axis settings, display state, and coordinate management.
 
+use crate::data::scene3d::{Camera3DState, ColorAxisSettings, Surface3DDef, XyzSeriesBinding};
 use crate::data::trace_look::TraceLook;
 use crate::data::traces::{TraceRef, TracesCollection};
 use serde::{Deserialize, Serialize};
@@ -218,6 +219,8 @@ impl AxisSettings {
 pub enum ScopeType {
     TimeScope,
     XYScope,
+    /// Three-dimensional line/surface scope rendered by the CPU 3D renderer.
+    XYZScope,
 }
 
 /// Position of the plot legend within the plot area.
@@ -251,6 +254,18 @@ pub struct ScopeData {
     pub time_window: f64,
     pub scope_type: ScopeType,
     pub xy_pairs: Vec<(Option<TraceRef>, Option<TraceRef>, TraceLook)>,
+    /// Z-axis settings for XYZ scopes.
+    pub z_axis: AxisSettings,
+    /// Independent scalar/color axis settings for XYZ scopes.
+    pub color_axis: ColorAxisSettings,
+    /// Streamed 3D line bindings for XYZ scopes.
+    pub xyz_series: Vec<XyzSeriesBinding>,
+    /// Dense math surface definitions for XYZ scopes.
+    pub surfaces3d: Vec<Surface3DDef>,
+    /// Orbit camera state for XYZ scopes.
+    pub camera3d: Camera3DState,
+    /// Revision-keyed CPU scene cache for XYZ scopes. Transient runtime state.
+    pub scene3d_cache: Option<(u64, crate::data::scene3d::Scene3D)>,
     pub paused: bool,
     pub show_legend: bool,
     /// When `true`, the legend is unconditionally hidden regardless of `show_legend`.
@@ -352,6 +367,12 @@ impl Default for ScopeData {
             time_window: 10.0,
             scope_type: ScopeType::TimeScope,
             xy_pairs: Vec::new(),
+            z_axis: AxisSettings::default(),
+            color_axis: ColorAxisSettings::default(),
+            xyz_series: Vec::new(),
+            surfaces3d: Vec::new(),
+            camera3d: Camera3DState::default(),
+            scene3d_cache: None,
             paused: false,
             show_legend: true,
             force_hide_legend: false,
@@ -405,6 +426,17 @@ impl ScopeData {
             }
         }
         self.xy_pairs.retain(|(x, y, _)| x.is_some() || y.is_some());
+        for series in self.xyz_series.iter_mut() {
+            for axis in [&mut series.x, &mut series.y, &mut series.z] {
+                if matches!(axis, crate::data::scene3d::Axis3DSource::Trace(t) if t == trace) {
+                    *axis = crate::data::scene3d::Axis3DSource::Constant(0.0);
+                }
+            }
+            if matches!(&series.color, crate::data::scene3d::Color3DSource::Trace(t) if t == trace) {
+                series.color = crate::data::scene3d::Color3DSource::Fixed;
+            }
+        }
+        self.scene3d_cache = None;
     }
 
     /// Append traces that are not already members of this scope, respecting
@@ -971,6 +1003,14 @@ impl ScopeData {
                     }
                 }
             }
+            (ScopeType::XYZScope, _) => {
+                for series in &self.xyz_series {
+                    let src = if is_x { &series.x } else { &series.y };
+                    if let crate::data::scene3d::Axis3DSource::Trace(trace) = src {
+                        push_name(trace);
+                    }
+                }
+            }
         }
 
         if names.is_empty() {
@@ -1030,6 +1070,7 @@ impl ScopeData {
                 Some(match self.scope_type {
                     ScopeType::TimeScope => "Time".to_string(),
                     ScopeType::XYScope => "X".to_string(),
+                    ScopeType::XYZScope => "X".to_string(),
                 })
             } else {
                 Some("Y".to_string())

@@ -160,6 +160,7 @@ fn to_fnode(e: &Expr, colors: &HashMap<TraceRef, Color32>, text_color: Color32) 
     match e {
         Expr::Num(v) => text(&fmt_num(*v)),
         Expr::Time => text("t"),
+        Expr::Spatial(var) => text(var.name()),
         Expr::Const(name, _) => text(match *name {
             "pi" => "π",
             other => other,

@@ -218,6 +218,32 @@ fn call_shape(f: Func, args: &[ExprShape]) -> ExprShape {
     }
 }
 
+/// Spatial variables available to multidimensional (3D) math expressions.
+///
+/// They are intentionally separate from ordinary trace references: `u`/`v`
+/// are surface-domain coordinates and `x`/`y`/`z` are the current spatial
+/// coordinates while dependent fields are evaluated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpatialVar {
+    U,
+    V,
+    X,
+    Y,
+    Z,
+}
+
+impl SpatialVar {
+    pub fn name(self) -> &'static str {
+        match self {
+            SpatialVar::U => "u",
+            SpatialVar::V => "v",
+            SpatialVar::X => "x",
+            SpatialVar::Y => "y",
+            SpatialVar::Z => "z",
+        }
+    }
+}
+
 /// Binary operators.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinOp {
@@ -281,6 +307,13 @@ pub enum Func {
     Sum,
     /// `len(a)` — element count of a vector/matrix → scalar.
     Len,
+    /// `at({trace}, time_expr)` — sample a trace at an explicit time in
+    /// multidimensional expressions. Ordinary scalar evaluation returns NaN;
+    /// the 3D evaluator interprets this special form.
+    At,
+    /// `at_elem({vector}, index_expr, time_expr)` — sample one element of a
+    /// declared vector/matrix group at an explicit time in 3D expressions.
+    AtElem,
 }
 
 impl Func {
@@ -319,6 +352,9 @@ impl Func {
         Func::Elem,
         Func::Sum,
         Func::Len,
+        // `at`/`at_elem` are intentionally not listed here: they are parsed
+        // for multidimensional spatial expressions but are not valid ordinary
+        // scalar math-trace functions.
     ];
 
     /// Look up a function by name.
@@ -357,6 +393,8 @@ impl Func {
             "elem" => Func::Elem,
             "sum" => Func::Sum,
             "len" => Func::Len,
+            "at" => Func::At,
+            "at_elem" => Func::AtElem,
             _ => return None,
         })
     }
@@ -397,15 +435,22 @@ impl Func {
             Func::Elem => "elem",
             Func::Sum => "sum",
             Func::Len => "len",
+            Func::At => "at",
+            Func::AtElem => "at_elem",
         }
     }
 
     /// Whether `n` is an accepted argument count for this function.
     fn arity_ok(self, n: usize) -> bool {
         match self {
-            Func::Root | Func::Atan2 | Func::Elem | Func::Dot | Func::Cross | Func::MatMul => {
-                n == 2
-            }
+            Func::AtElem => n == 3,
+            Func::Root
+            | Func::Atan2
+            | Func::Elem
+            | Func::Dot
+            | Func::Cross
+            | Func::MatMul
+            | Func::At => n == 2,
             Func::Log => n == 1 || n == 2,
             Func::Min | Func::Max | Func::MinH | Func::MaxH => n >= 1,
             _ => n == 1,
@@ -415,14 +460,21 @@ impl Func {
     /// Human-readable accepted-argument-count description for error messages.
     fn arity_desc(self) -> &'static str {
         match self {
-            Func::Root | Func::Atan2 | Func::Elem | Func::Dot | Func::Cross | Func::MatMul => "2",
+            Func::AtElem => "3",
+            Func::Root
+            | Func::Atan2
+            | Func::Elem
+            | Func::Dot
+            | Func::Cross
+            | Func::MatMul
+            | Func::At => "2",
             Func::Log => "1 or 2",
             Func::Min | Func::Max | Func::MinH | Func::MaxH => "1 or more",
             _ => "1",
         }
     }
 
-    fn eval(self, args: &[f64]) -> f64 {
+    pub(crate) fn eval(self, args: &[f64]) -> f64 {
         match self {
             Func::Sqrt => args[0].sqrt(),
             Func::Root => {
@@ -475,7 +527,9 @@ impl Func {
             | Func::Transpose
             | Func::Elem
             | Func::Sum
-            | Func::Len => f64::NAN,
+            | Func::Len
+            | Func::At
+            | Func::AtElem => f64::NAN,
         }
     }
 
@@ -694,6 +748,9 @@ pub enum Expr {
     Num(f64),
     /// The sample timestamp `t`.
     Time,
+    /// A multidimensional spatial variable (`u`, `v`, `x`, `y`, or `z`).
+    /// Outside the spatial evaluator this evaluates to NaN.
+    Spatial(SpatialVar),
     /// Named constant: `pi`, `e`.
     Const(&'static str, f64),
     /// Reference to a trace `{name}`.
@@ -780,6 +837,7 @@ impl Expr {
         match self {
             Expr::Num(v) => *v,
             Expr::Time => t,
+            Expr::Spatial(_) => f64::NAN,
             Expr::Const(_, v) => *v,
             Expr::Trace(name) => get(name).unwrap_or(f64::NAN),
             Expr::Neg(inner) => -inner.eval_rec(t, get, state, slot),
@@ -864,6 +922,7 @@ impl Expr {
         match self {
             Expr::Num(v) => Value::Scalar(*v),
             Expr::Time => Value::Scalar(t),
+            Expr::Spatial(_) => Value::Scalar(f64::NAN),
             Expr::Const(_, v) => Value::Scalar(*v),
             Expr::Trace(name) => get(name, t).unwrap_or(Value::Scalar(f64::NAN)),
             Expr::Neg(inner) => {
@@ -933,7 +992,7 @@ impl Expr {
     /// correct (empty) fallback.
     pub fn infer_shape(&self, group_shape: &dyn Fn(&TraceRef) -> Option<VectorShape>) -> ExprShape {
         match self {
-            Expr::Num(_) | Expr::Time | Expr::Const(..) => ExprShape::Scalar,
+            Expr::Num(_) | Expr::Time | Expr::Spatial(_) | Expr::Const(..) => ExprShape::Scalar,
             Expr::Trace(name) => match group_shape(name) {
                 Some(VectorShape::Vector(n)) => ExprShape::Vector(n),
                 Some(VectorShape::Matrix { rows, cols }) => ExprShape::Matrix { rows, cols },
@@ -986,7 +1045,7 @@ impl Expr {
                     a.collect_traces(out);
                 }
             }
-            Expr::Num(_) | Expr::Time | Expr::Const(_, _) => {}
+            Expr::Num(_) | Expr::Time | Expr::Spatial(_) | Expr::Const(_, _) => {}
         }
     }
 }
@@ -1258,6 +1317,11 @@ impl Parser {
             }
             Some(Tok::Ident(name)) => match name.as_str() {
                 "t" => Ok(Expr::Time),
+                "u" => Ok(Expr::Spatial(SpatialVar::U)),
+                "v" => Ok(Expr::Spatial(SpatialVar::V)),
+                "x" => Ok(Expr::Spatial(SpatialVar::X)),
+                "y" => Ok(Expr::Spatial(SpatialVar::Y)),
+                "z" => Ok(Expr::Spatial(SpatialVar::Z)),
                 "pi" => Ok(Expr::Const("pi", std::f64::consts::PI)),
                 "e" => Ok(Expr::Const("e", std::f64::consts::E)),
                 _ => {

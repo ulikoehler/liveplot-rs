@@ -11,6 +11,10 @@ use serde::{Deserialize, Serialize};
 use crate::data::fft::FFTWindow;
 use crate::data::math::MathTrace;
 use crate::data::measurement::Measurement;
+use crate::data::scene3d::{
+    Axis3DSource, Camera3DState, Color3DSource, ColorAxisSettings, ColorMap3D,
+    Surface3DDef, SurfaceGeometry3D, SurfaceTimeMode3D, XyzSeriesBinding,
+};
 use crate::data::scope::{AxisSettings, ScopeData, ScopeType};
 use crate::data::thresholds::{ThresholdDef, ThresholdKind};
 use crate::data::trace_look::{RenderMode, TraceLook};
@@ -458,6 +462,365 @@ impl ThresholdSerde {
     }
 }
 
+
+// ---------- 3D scope serializable mirror types ----------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Axis3DSourceSerde {
+    Trace { trace: String },
+    Time,
+    Index,
+    Constant { value: f64 },
+}
+
+impl From<&Axis3DSource> for Axis3DSourceSerde {
+    fn from(src: &Axis3DSource) -> Self {
+        match src {
+            Axis3DSource::Trace(t) => Self::Trace { trace: t.0.clone() },
+            Axis3DSource::Time => Self::Time,
+            Axis3DSource::Index => Self::Index,
+            Axis3DSource::Constant(v) => Self::Constant { value: *v },
+        }
+    }
+}
+
+impl From<Axis3DSourceSerde> for Axis3DSource {
+    fn from(src: Axis3DSourceSerde) -> Self {
+        match src {
+            Axis3DSourceSerde::Trace { trace } => Self::Trace(TraceRef(trace)),
+            Axis3DSourceSerde::Time => Self::Time,
+            Axis3DSourceSerde::Index => Self::Index,
+            Axis3DSourceSerde::Constant { value } => Self::Constant(value),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Color3DSourceSerde {
+    Fixed,
+    Z,
+    Time,
+    Trace { trace: String },
+    Constant { value: f64 },
+    Expression { expression: String },
+}
+
+impl From<&Color3DSource> for Color3DSourceSerde {
+    fn from(src: &Color3DSource) -> Self {
+        match src {
+            Color3DSource::Fixed => Self::Fixed,
+            Color3DSource::Z => Self::Z,
+            Color3DSource::Time => Self::Time,
+            Color3DSource::Trace(t) => Self::Trace { trace: t.0.clone() },
+            Color3DSource::Constant(v) => Self::Constant { value: *v },
+            Color3DSource::Expression(expr) => Self::Expression { expression: expr.clone() },
+        }
+    }
+}
+
+impl From<Color3DSourceSerde> for Color3DSource {
+    fn from(src: Color3DSourceSerde) -> Self {
+        match src {
+            Color3DSourceSerde::Fixed => Self::Fixed,
+            Color3DSourceSerde::Z => Self::Z,
+            Color3DSourceSerde::Time => Self::Time,
+            Color3DSourceSerde::Trace { trace } => Self::Trace(TraceRef(trace)),
+            Color3DSourceSerde::Constant { value } => Self::Constant(value),
+            Color3DSourceSerde::Expression { expression } => Self::Expression(expression),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct XyzSeriesSerde {
+    pub x: Axis3DSourceSerde,
+    pub y: Axis3DSourceSerde,
+    pub z: Axis3DSourceSerde,
+    pub color: Color3DSourceSerde,
+    pub look: TraceLookSerde,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default = "default_xyz_max_render_points")]
+    pub max_render_points: usize,
+    #[serde(default = "default_true")]
+    pub visible: bool,
+}
+
+fn default_xyz_max_render_points() -> usize { 2_000 }
+fn default_true() -> bool { true }
+
+impl From<&XyzSeriesBinding> for XyzSeriesSerde {
+    fn from(series: &XyzSeriesBinding) -> Self {
+        Self {
+            x: Axis3DSourceSerde::from(&series.x),
+            y: Axis3DSourceSerde::from(&series.y),
+            z: Axis3DSourceSerde::from(&series.z),
+            color: Color3DSourceSerde::from(&series.color),
+            look: TraceLookSerde::from(&series.look),
+            label: series.label.clone(),
+            max_render_points: series.max_render_points,
+            visible: series.visible,
+        }
+    }
+}
+
+impl From<XyzSeriesSerde> for XyzSeriesBinding {
+    fn from(series: XyzSeriesSerde) -> Self {
+        Self {
+            x: Axis3DSource::from(series.x),
+            y: Axis3DSource::from(series.y),
+            z: Axis3DSource::from(series.z),
+            color: Color3DSource::from(series.color),
+            look: series.look.into_look(),
+            label: series.label,
+            max_render_points: series.max_render_points,
+            visible: series.visible,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SurfaceTimeMode3DSerde {
+    Static,
+    Rolling,
+    Snapshots,
+}
+
+impl From<SurfaceTimeMode3D> for SurfaceTimeMode3DSerde {
+    fn from(mode: SurfaceTimeMode3D) -> Self {
+        match mode {
+            SurfaceTimeMode3D::Static => Self::Static,
+            SurfaceTimeMode3D::Rolling => Self::Rolling,
+            SurfaceTimeMode3D::Snapshots => Self::Snapshots,
+        }
+    }
+}
+
+impl From<SurfaceTimeMode3DSerde> for SurfaceTimeMode3D {
+    fn from(mode: SurfaceTimeMode3DSerde) -> Self {
+        match mode {
+            SurfaceTimeMode3DSerde::Static => Self::Static,
+            SurfaceTimeMode3DSerde::Rolling => Self::Rolling,
+            SurfaceTimeMode3DSerde::Snapshots => Self::Snapshots,
+        }
+    }
+}
+
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SurfaceGeometry3DSerde {
+    Mesh,
+    RowLines,
+}
+
+impl From<SurfaceGeometry3D> for SurfaceGeometry3DSerde {
+    fn from(geometry: SurfaceGeometry3D) -> Self {
+        match geometry {
+            SurfaceGeometry3D::Mesh => Self::Mesh,
+            SurfaceGeometry3D::RowLines => Self::RowLines,
+        }
+    }
+}
+
+impl From<SurfaceGeometry3DSerde> for SurfaceGeometry3D {
+    fn from(geometry: SurfaceGeometry3DSerde) -> Self {
+        match geometry {
+            SurfaceGeometry3DSerde::Mesh => Self::Mesh,
+            SurfaceGeometry3DSerde::RowLines => Self::RowLines,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Surface3DDefSerde {
+    pub name: String,
+    pub x_expr: String,
+    pub y_expr: String,
+    pub z_expr: String,
+    #[serde(default)]
+    pub color_expr: String,
+    #[serde(default = "default_surface_resolution")]
+    pub rows: usize,
+    #[serde(default = "default_surface_resolution")]
+    pub cols: usize,
+    #[serde(default = "default_uv_range")]
+    pub u_range: [f64; 2],
+    #[serde(default = "default_uv_range")]
+    pub v_range: [f64; 2],
+    #[serde(default)]
+    pub time_mode: Option<SurfaceTimeMode3DSerde>,
+    #[serde(default)]
+    pub geometry: Option<SurfaceGeometry3DSerde>,
+    #[serde(default = "default_surface_time_window")]
+    pub time_window: f64,
+    #[serde(default = "default_true")]
+    pub visible: bool,
+}
+
+fn default_surface_resolution() -> usize { 65 }
+fn default_uv_range() -> [f64; 2] { [-1.0, 1.0] }
+fn default_surface_time_window() -> f64 { 10.0 }
+
+impl From<&Surface3DDef> for Surface3DDefSerde {
+    fn from(surface: &Surface3DDef) -> Self {
+        Self {
+            name: surface.name.clone(),
+            x_expr: surface.x_expr.clone(),
+            y_expr: surface.y_expr.clone(),
+            z_expr: surface.z_expr.clone(),
+            color_expr: surface.color_expr.clone(),
+            rows: surface.rows,
+            cols: surface.cols,
+            u_range: [surface.u_range.0, surface.u_range.1],
+            v_range: [surface.v_range.0, surface.v_range.1],
+            time_mode: Some(SurfaceTimeMode3DSerde::from(surface.time_mode)),
+            geometry: Some(SurfaceGeometry3DSerde::from(surface.geometry)),
+            time_window: surface.time_window,
+            visible: surface.visible,
+        }
+    }
+}
+
+impl From<Surface3DDefSerde> for Surface3DDef {
+    fn from(surface: Surface3DDefSerde) -> Self {
+        Self {
+            name: surface.name,
+            x_expr: surface.x_expr,
+            y_expr: surface.y_expr,
+            z_expr: surface.z_expr,
+            color_expr: surface.color_expr,
+            rows: surface.rows,
+            cols: surface.cols,
+            u_range: (surface.u_range[0], surface.u_range[1]),
+            v_range: (surface.v_range[0], surface.v_range[1]),
+            time_mode: surface
+                .time_mode
+                .map(SurfaceTimeMode3D::from)
+                .unwrap_or_default(),
+            geometry: surface
+                .geometry
+                .map(SurfaceGeometry3D::from)
+                .unwrap_or_default(),
+            time_window: surface.time_window,
+            visible: surface.visible,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorMap3DSerde {
+    Viridis,
+    Turbo,
+    Grayscale,
+}
+
+impl From<ColorMap3D> for ColorMap3DSerde {
+    fn from(map: ColorMap3D) -> Self {
+        match map {
+            ColorMap3D::Viridis => Self::Viridis,
+            ColorMap3D::Turbo => Self::Turbo,
+            ColorMap3D::Grayscale => Self::Grayscale,
+        }
+    }
+}
+
+impl From<ColorMap3DSerde> for ColorMap3D {
+    fn from(map: ColorMap3DSerde) -> Self {
+        match map {
+            ColorMap3DSerde::Viridis => Self::Viridis,
+            ColorMap3DSerde::Turbo => Self::Turbo,
+            ColorMap3DSerde::Grayscale => Self::Grayscale,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ColorAxisSettingsSerde {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub auto_fit: bool,
+    #[serde(default = "default_color_bounds")]
+    pub bounds: [f64; 2],
+    #[serde(default)]
+    pub log_scale: bool,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub colormap: Option<ColorMap3DSerde>,
+}
+
+fn default_color_bounds() -> [f64; 2] { [0.0, 1.0] }
+
+impl From<&ColorAxisSettings> for ColorAxisSettingsSerde {
+    fn from(axis: &ColorAxisSettings) -> Self {
+        Self {
+            enabled: axis.enabled,
+            auto_fit: axis.auto_fit,
+            bounds: [axis.bounds.0, axis.bounds.1],
+            log_scale: axis.log_scale,
+            name: axis.name.clone(),
+            colormap: Some(ColorMap3DSerde::from(axis.colormap)),
+        }
+    }
+}
+
+impl From<ColorAxisSettingsSerde> for ColorAxisSettings {
+    fn from(axis: ColorAxisSettingsSerde) -> Self {
+        Self {
+            enabled: axis.enabled,
+            auto_fit: axis.auto_fit,
+            bounds: (axis.bounds[0], axis.bounds[1]),
+            log_scale: axis.log_scale,
+            name: axis.name,
+            colormap: axis.colormap.map(ColorMap3D::from).unwrap_or_default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct Camera3DStateSerde {
+    #[serde(default = "default_camera_yaw")]
+    pub yaw: f32,
+    #[serde(default = "default_camera_pitch")]
+    pub pitch: f32,
+    #[serde(default = "default_one_f32")]
+    pub zoom: f32,
+    #[serde(default)]
+    pub center: Option<[f64; 3]>,
+}
+
+fn default_camera_yaw() -> f32 { -0.75 }
+fn default_camera_pitch() -> f32 { 0.55 }
+fn default_one_f32() -> f32 { 1.0 }
+
+impl From<&Camera3DState> for Camera3DStateSerde {
+    fn from(camera: &Camera3DState) -> Self {
+        Self {
+            yaw: camera.yaw,
+            pitch: camera.pitch,
+            zoom: camera.zoom,
+            center: camera.center,
+        }
+    }
+}
+
+impl From<Camera3DStateSerde> for Camera3DState {
+    fn from(camera: Camera3DStateSerde) -> Self {
+        Self {
+            yaw: camera.yaw,
+            pitch: camera.pitch,
+            zoom: camera.zoom,
+            center: camera.center,
+        }
+    }
+}
+
 /// Serializable XY pair entry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct XYPairSerde {
@@ -495,8 +858,23 @@ pub enum ScopeLayoutNodeSerde {
 pub struct ScopeStateSerde {
     pub x_axis: AxisSettingsSerde,
     pub y_axis: AxisSettingsSerde,
+    /// Z/color-axis and content state for XYZ scopes. Optional for backward
+    /// compatibility with saves that predate 3D scopes.
+    #[serde(default)]
+    pub z_axis: Option<AxisSettingsSerde>,
+    #[serde(default)]
+    pub color_axis: Option<ColorAxisSettingsSerde>,
+    #[serde(default)]
+    pub xyz_series: Vec<XyzSeriesSerde>,
+    #[serde(default)]
+    pub surfaces3d: Vec<Surface3DDefSerde>,
+    #[serde(default)]
+    pub camera3d: Option<Camera3DStateSerde>,
     pub time_window: f64,
     pub scope_is_xy: bool,
+    /// "time", "xy", or "xyz". When absent, `scope_is_xy` decides (legacy saves).
+    #[serde(default)]
+    pub scope_type: Option<String>,
     pub show_legend: bool,
     pub show_info_in_legend: bool,
     /// Position of the legend within the plot area.
@@ -537,8 +915,18 @@ impl From<&ScopeData> for ScopeStateSerde {
         Self {
             x_axis: AxisSettingsSerde::from(&s.x_axis),
             y_axis: AxisSettingsSerde::from(&s.y_axis),
+            z_axis: Some(AxisSettingsSerde::from(&s.z_axis)),
+            color_axis: Some(ColorAxisSettingsSerde::from(&s.color_axis)),
+            xyz_series: s.xyz_series.iter().map(XyzSeriesSerde::from).collect(),
+            surfaces3d: s.surfaces3d.iter().map(Surface3DDefSerde::from).collect(),
+            camera3d: Some(Camera3DStateSerde::from(&s.camera3d)),
             time_window: s.time_window,
             scope_is_xy: matches!(s.scope_type, ScopeType::XYScope),
+            scope_type: Some(match s.scope_type {
+                ScopeType::TimeScope => "time".to_string(),
+                ScopeType::XYScope => "xy".to_string(),
+                ScopeType::XYZScope => "xyz".to_string(),
+            }),
             show_legend: s.show_legend,
             show_info_in_legend: s.show_info_in_legend,
             legend_position: s.legend_position,
@@ -577,11 +965,33 @@ impl ScopeStateSerde {
     pub fn apply_to(self, scope: &mut ScopeData) {
         self.x_axis.apply_to(&mut scope.x_axis);
         self.y_axis.apply_to(&mut scope.y_axis);
+        if let Some(z_axis) = self.z_axis {
+            z_axis.apply_to(&mut scope.z_axis);
+        }
+        if let Some(color_axis) = self.color_axis {
+            scope.color_axis = ColorAxisSettings::from(color_axis);
+        }
+        scope.xyz_series = self
+            .xyz_series
+            .into_iter()
+            .map(XyzSeriesBinding::from)
+            .collect();
+        scope.surfaces3d = self
+            .surfaces3d
+            .into_iter()
+            .map(Surface3DDef::from)
+            .collect();
+        if let Some(camera) = self.camera3d {
+            scope.camera3d = Camera3DState::from(camera);
+        }
+        scope.scene3d_cache = None;
         scope.time_window = self.time_window;
-        scope.scope_type = if self.scope_is_xy {
-            ScopeType::XYScope
-        } else {
-            ScopeType::TimeScope
+        scope.scope_type = match self.scope_type.as_deref() {
+            Some("xyz") => ScopeType::XYZScope,
+            Some("xy") => ScopeType::XYScope,
+            Some("time") => ScopeType::TimeScope,
+            _ if self.scope_is_xy => ScopeType::XYScope,
+            _ => ScopeType::TimeScope,
         };
         scope.show_legend = self.show_legend;
         scope.show_info_in_legend = self.show_info_in_legend;
@@ -702,9 +1112,7 @@ pub struct MarkerSerde {
     pub scope_id: Option<usize>,
 }
 
-fn default_true() -> bool {
-    true
-}
+
 
 fn default_ser_marker_shape() -> SerMarkerShape {
     SerMarkerShape::Circle
@@ -899,8 +1307,14 @@ impl Default for AppStateSerde {
                     always_scientific: false,
                     show_label: false,
                 },
+                z_axis: None,
+                color_axis: None,
+                xyz_series: Vec::new(),
+                surfaces3d: Vec::new(),
+                camera3d: None,
                 time_window: 10.0,
                 scope_is_xy: false,
+                scope_type: Some("time".to_string()),
                 show_legend: true,
                 show_info_in_legend: false,
                 legend_position: crate::data::scope::LegendPosition::default(),
@@ -988,5 +1402,32 @@ pub fn apply_trace_styles(
             s.offset,
             s.display_name.as_deref(),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::scene3d::Surface3DDef;
+
+    #[test]
+    fn xyz_scope_state_roundtrips() {
+        let mut scope = ScopeData::default();
+        scope.scope_type = ScopeType::XYZScope;
+        scope.xyz_series.push(crate::data::scene3d::XyzSeriesBinding::xy_time("x", "y"));
+        scope.surfaces3d.push(Surface3DDef::rolling_vector_waterfall("sig", 8, 5.0));
+        scope.camera3d.zoom = 2.5;
+
+        let serde_state = ScopeStateSerde::from(&scope);
+        let json = serde_json::to_string(&serde_state).unwrap();
+        let decoded: ScopeStateSerde = serde_json::from_str(&json).unwrap();
+
+        let mut restored = ScopeData::default();
+        decoded.apply_to(&mut restored);
+        assert_eq!(restored.scope_type, ScopeType::XYZScope);
+        assert_eq!(restored.xyz_series.len(), 1);
+        assert_eq!(restored.surfaces3d.len(), 1);
+        assert_eq!(restored.surfaces3d[0].cols, 8);
+        assert_eq!(restored.camera3d.zoom, 2.5);
     }
 }

@@ -1615,6 +1615,12 @@ impl ScopePanel {
         // turns `Plot::new`'s salt into an id.
         let plot_id = ui.make_persistent_id(format!("scope_plot_{}", self.data.name));
         self.data.plot_id = Some(plot_id);
+
+        if self.data.scope_type == ScopeType::XYZScope {
+            crate::panels::scope3d_render::render_xyz_scope(ui, &mut self.data, traces);
+            return;
+        }
+
         #[cfg(feature = "volcano")]
         let volcano = self.data.volcano_enabled;
         let mut plot = Plot::new(format!("scope_plot_{}", self.data.name))
@@ -2493,6 +2499,32 @@ impl ScopePanel {
                                     let look = TraceLook::default();
                                     self.data.xy_pairs.push((Some(trace.clone()), None, look));
                                 }
+                            } else if self.data.scope_type == ScopeType::XYZScope {
+                                // Fill X, then Y, then Z of the newest series.
+                                // Constant(0) is the UI-created empty slot convention.
+                                fn empty_slot(axis: &crate::data::scene3d::Axis3DSource) -> bool {
+                                    matches!(axis, crate::data::scene3d::Axis3DSource::Constant(v) if *v == 0.0)
+                                }
+                                let mut look = TraceLook::default();
+                                if self.data.xyz_series.is_empty()
+                                    || !empty_slot(&self.data.xyz_series.last().expect("non-empty").z)
+                                {
+                                    look.visible = true;
+                                    self.data.xyz_series.push(crate::data::scene3d::XyzSeriesBinding {
+                                        look,
+                                        ..Default::default()
+                                    });
+                                }
+                                if let Some(series) = self.data.xyz_series.last_mut() {
+                                    if empty_slot(&series.x) {
+                                        series.x = crate::data::scene3d::Axis3DSource::Trace(trace.clone());
+                                    } else if empty_slot(&series.y) {
+                                        series.y = crate::data::scene3d::Axis3DSource::Trace(trace.clone());
+                                    } else if empty_slot(&series.z) {
+                                        series.z = crate::data::scene3d::Axis3DSource::Trace(trace.clone());
+                                    }
+                                }
+                                self.data.scene3d_cache = None;
                             }
                             if !self.data.trace_order.iter().any(|t| t == trace) {
                                 self.data.trace_order.push(trace.clone());
