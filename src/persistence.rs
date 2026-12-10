@@ -13,7 +13,7 @@ use crate::data::math::MathTrace;
 use crate::data::measurement::Measurement;
 use crate::data::scene3d::{
     Axis3DSource, Camera3DState, Color3DSource, ColorAxisSettings, ColorMap3D, Surface3DDef,
-    SurfaceGeometry3D, SurfaceTimeMode3D, XyzSeriesBinding,
+    SurfaceGeometry3D, SurfaceTimeMode3D, XyzRowMode, XyzSeriesBinding,
 };
 use crate::data::scope::{AxisSettings, ScopeData, ScopeType};
 use crate::data::thresholds::{ThresholdDef, ThresholdKind};
@@ -537,6 +537,35 @@ impl From<Color3DSourceSerde> for Color3DSource {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum XyzRowModeSerde {
+    #[default]
+    Auto,
+    Line,
+    Surface,
+}
+
+impl From<XyzRowMode> for XyzRowModeSerde {
+    fn from(mode: XyzRowMode) -> Self {
+        match mode {
+            XyzRowMode::Auto => Self::Auto,
+            XyzRowMode::Line => Self::Line,
+            XyzRowMode::Surface => Self::Surface,
+        }
+    }
+}
+
+impl From<XyzRowModeSerde> for XyzRowMode {
+    fn from(mode: XyzRowModeSerde) -> Self {
+        match mode {
+            XyzRowModeSerde::Auto => Self::Auto,
+            XyzRowModeSerde::Line => Self::Line,
+            XyzRowModeSerde::Surface => Self::Surface,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct XyzSeriesSerde {
     pub x: Axis3DSourceSerde,
@@ -550,6 +579,8 @@ pub struct XyzSeriesSerde {
     pub max_render_points: usize,
     #[serde(default = "default_true")]
     pub visible: bool,
+    #[serde(default)]
+    pub mode: XyzRowModeSerde,
 }
 
 fn default_xyz_max_render_points() -> usize {
@@ -570,6 +601,7 @@ impl From<&XyzSeriesBinding> for XyzSeriesSerde {
             label: series.label.clone(),
             max_render_points: series.max_render_points,
             visible: series.visible,
+            mode: XyzRowModeSerde::from(series.mode),
         }
     }
 }
@@ -585,6 +617,7 @@ impl From<XyzSeriesSerde> for XyzSeriesBinding {
             label: series.label,
             max_render_points: series.max_render_points,
             visible: series.visible,
+            mode: XyzRowMode::from(series.mode),
         }
     }
 }

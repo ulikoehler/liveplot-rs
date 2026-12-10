@@ -114,11 +114,10 @@ fn liveplot_controller_clear_all() {
     steps(&mut bed, 2);
     lc.request_clear_all();
     steps(&mut bed, 2);
-    let len: usize = bed
-        .harness
-        .state()
-        .traces_data
+    let traces = &bed.harness.state().traces_data;
+    let len: usize = traces
         .traces_iter()
+        .filter(|(name, _)| !traces.view_trace_names.contains(*name))
         .map(|(_, t)| t.live.len())
         .sum();
     assert_eq!(len, 0);

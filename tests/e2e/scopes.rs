@@ -61,20 +61,18 @@ fn xy_view_traces_track_axis_bounds() {
         s.y_axis.bounds = (-1.0, 1.0);
         s.x_axis.auto_fit = false;
         s.y_axis.auto_fit = false;
-        s.view_x_trace = true;
-        s.view_y_trace = true;
     }
     steps(&mut bed, 3);
 
     let traces = &bed.harness.state().traces_data;
     let x = traces
-        .get_points(&TraceRef("x-View".into()), false)
+        .get_points(&TraceRef("x".into()), false)
         .expect("x view trace should exist");
     assert_eq!(x.len(), 512);
     assert_eq!(x[0], [10.0, 10.0]);
     assert_eq!(*x.back().unwrap(), [20.0, 20.0]);
     let y = traces
-        .get_points(&TraceRef("y-View".into()), false)
+        .get_points(&TraceRef("y".into()), false)
         .expect("y view trace should exist");
     assert_eq!(y[0], [-1.0, -1.0]);
     assert_eq!(*y.back().unwrap(), [1.0, 1.0]);
@@ -86,17 +84,19 @@ fn xy_view_traces_track_axis_bounds() {
         .harness
         .state()
         .traces_data
-        .get_points(&TraceRef("x-View".into()), false)
+        .get_points(&TraceRef("x".into()), false)
         .unwrap();
     assert_eq!(x[0], [0.0, 0.0]);
     assert_eq!(*x.back().unwrap(), [1.0, 1.0]);
 
-    // Switching one flag off removes only that trace.
-    scope_mut(&mut bed, 0).view_x_trace = false;
+    // Switching away from XY removes the spatial axes; the time axis remains
+    // because a scope still exists.
+    scope_mut(&mut bed, 0).scope_type = ScopeType::TimeScope;
     steps(&mut bed, 2);
     let traces = &bed.harness.state().traces_data;
-    assert!(!traces.contains_key(&TraceRef("x-View".into())));
-    assert!(traces.contains_key(&TraceRef("y-View".into())));
+    assert!(!traces.contains_key(&TraceRef("x".into())));
+    assert!(!traces.contains_key(&TraceRef("y".into())));
+    assert!(traces.contains_key(&TraceRef("t".into())));
 }
 
 #[test]
@@ -130,7 +130,6 @@ fn view_trace_math_recomputes_on_bounds_change() {
         s.name = "View".to_string();
         s.x_axis.bounds = (10.0, 20.0);
         s.x_axis.auto_fit = false;
-        s.view_x_trace = true;
     }
     {
         let mp = find_panel_mut::<MathPanel>(&mut bed).unwrap();
@@ -138,7 +137,7 @@ fn view_trace_math_recomputes_on_bounds_change() {
             MathTrace::new(
                 TraceRef("dbl".into()),
                 MathKind::Formula {
-                    expr: "2*{x-View}".into(),
+                    expr: "2*{x}".into(),
                 },
             ),
             // Chained def — must also fully recompute (volatile cascades).
@@ -202,18 +201,11 @@ fn xyz_view_traces_track_spatial_axes() {
         s.x_axis.auto_fit = false;
         s.y_axis.auto_fit = false;
         s.z_axis.auto_fit = false;
-        s.view_x_trace = true;
-        s.view_y_trace = true;
-        s.view_z_trace = true;
     }
     steps(&mut bed, 3);
 
     let traces = &bed.harness.state().traces_data;
-    for (name, lo, hi) in [
-        ("x-XYZView", -2.0, 4.0),
-        ("y-XYZView", 10.0, 20.0),
-        ("z-XYZView", -1.0, 1.0),
-    ] {
+    for (name, lo, hi) in [("x", -2.0, 4.0), ("y", 10.0, 20.0), ("z", -1.0, 1.0)] {
         let pts = traces
             .get_points(&TraceRef(name.into()), false)
             .unwrap_or_else(|| panic!("{name} should exist"));
@@ -239,7 +231,6 @@ fn time_view_trace_tracks_data_time_window() {
         s.scope_type = ScopeType::XYZScope;
         s.name = "TView".to_string();
         s.time_window = 0.5;
-        s.view_time_trace = true;
     }
     steps(&mut bed, 4);
 
@@ -247,13 +238,69 @@ fn time_view_trace_tracks_data_time_window() {
         .harness
         .state()
         .traces_data
-        .get_points(&TraceRef("t-TView".into()), false)
+        .get_points(&TraceRef("t".into()), false)
         .expect("time view trace should exist");
     assert_eq!(pts.len(), 512);
     let latest = 1000.0 + 99.0 / 100.0;
     assert!((pts[0][0] - (latest - 0.5)).abs() < 1e-6);
     assert!((pts.back().unwrap()[0] - latest).abs() < 1e-6);
     assert_eq!(pts[0][0], pts[0][1]);
+}
+
+#[test]
+fn global_axis_ranges_merge_only_small_gaps() {
+    let mut bed = make_test_bed();
+    bed.harness.state_mut().liveplot_panel.add_scope();
+    {
+        let mut scopes = bed.harness.state_mut().liveplot_panel.get_data_mut();
+        scopes[0].scope_type = ScopeType::XYScope;
+        scopes[0].x_axis.bounds = (0.0, 4.0);
+        scopes[0].x_axis.auto_fit = false;
+        scopes[1].scope_type = ScopeType::XYScope;
+        scopes[1].x_axis.bounds = (14.0, 18.0);
+        scopes[1].x_axis.auto_fit = false;
+    }
+    steps(&mut bed, 3);
+    let axis =
+        bed.harness.state().traces_data.global_axes[&liveplot::data::axis1d::GlobalAxis::X].clone();
+    assert_eq!(axis.interval_count(), 2);
+    assert!(axis.samples.iter().all(|v| *v <= 4.0 || *v >= 14.0));
+
+    // A four-unit gap equals the smaller four-unit range width, so the next
+    // ranges merge into one continuous interval.
+    {
+        let mut scopes = bed.harness.state_mut().liveplot_panel.get_data_mut();
+        scopes[1].x_axis.bounds = (8.0, 12.0);
+    }
+    steps(&mut bed, 3);
+    let axis =
+        bed.harness.state().traces_data.global_axes[&liveplot::data::axis1d::GlobalAxis::X].clone();
+    assert_eq!(axis.interval_count(), 1);
+    assert_eq!(axis.intervals[0].min, 0.0);
+    assert_eq!(axis.intervals[0].max, 12.0);
+}
+
+#[test]
+fn global_axis_preferred_name_collision_uses_fallback() {
+    let mut bed = make_test_bed();
+    feed_spec(&bed, "x", &SignalSpec::Constant { v: 5.0 }, 4, 10.0, 0.0);
+    {
+        let s = scope_mut(&mut bed, 0);
+        s.scope_type = ScopeType::XYScope;
+    }
+    steps(&mut bed, 3);
+    let traces = &bed.harness.state().traces_data;
+    assert!(traces.contains_key(&TraceRef("axis-x".into())));
+    assert_eq!(
+        traces.global_axis_names[&liveplot::data::axis1d::GlobalAxis::X].0,
+        "axis-x"
+    );
+    // The user's pre-existing `x` trace must not be overwritten by axis
+    // identity samples.
+    let user_points = traces
+        .get_points(&TraceRef("x".into()), false)
+        .expect("user x trace should remain");
+    assert!(user_points.iter().all(|p| p[1] == 5.0));
 }
 
 #[test]
@@ -290,9 +337,8 @@ fn xyz_view_axis_feeds_computed_math_line() {
         s.name = "Math3D".to_string();
         s.x_axis.bounds = (-2.0, 2.0);
         s.x_axis.auto_fit = false;
-        s.view_x_trace = true;
         s.xyz_series.push(XyzSeriesBinding {
-            x: Axis3DSource::Trace(TraceRef("x-Math3D".into())),
+            x: Axis3DSource::Trace(TraceRef("x".into())),
             y: Axis3DSource::Trace(TraceRef("sinX".into())),
             z: Axis3DSource::Constant(0.0),
             color: Color3DSource::Fixed,
@@ -304,7 +350,7 @@ fn xyz_view_axis_feeds_computed_math_line() {
         mp.set_math_traces(vec![MathTrace::new(
             TraceRef("sinX".into()),
             MathKind::Formula {
-                expr: "sin({x-Math3D})".into(),
+                expr: "sin({x})".into(),
             },
         )]);
     }
@@ -325,6 +371,129 @@ fn xyz_view_axis_feeds_computed_math_line() {
     let x1 = line.positions.last().unwrap()[0];
     assert!((x1 - 2.0).abs() < 1e-9);
     assert!((line.positions.last().unwrap()[1] - x1.sin()).abs() < 1e-9);
+}
+
+#[test]
+fn xyz_math_grid_row_automatically_becomes_surface() {
+    use liveplot::data::math::{MathKind, MathTrace};
+    use liveplot::data::scene3d::{build_scene, Axis3DSource, Color3DSource, XyzSeriesBinding};
+    use liveplot::panels::MathPanel;
+
+    let mut bed = make_test_bed();
+    {
+        let s = scope_mut(&mut bed, 0);
+        s.scope_type = ScopeType::XYZScope;
+        s.x_axis.bounds = (0.0, 1.0);
+        s.y_axis.bounds = (10.0, 11.0);
+        s.x_axis.auto_fit = false;
+        s.y_axis.auto_fit = false;
+        s.xyz_series.push(XyzSeriesBinding {
+            x: Axis3DSource::Trace(TraceRef("x".into())),
+            y: Axis3DSource::Trace(TraceRef("y".into())),
+            z: Axis3DSource::Trace(TraceRef("field".into())),
+            color: Color3DSource::Z,
+            ..Default::default()
+        });
+    }
+    {
+        let mp = find_panel_mut::<MathPanel>(&mut bed).unwrap();
+        mp.set_math_traces(vec![MathTrace::new(
+            TraceRef("field".into()),
+            MathKind::Formula { expr: "x*y".into() },
+        )]);
+    }
+    steps(&mut bed, 4);
+
+    let traces = &bed.harness.state().traces_data;
+    assert!(traces.math_grids.contains_key(&TraceRef("field".into())));
+    let scope_data = scope(&bed, 0);
+    let scene = build_scene(
+        &scope_data.xyz_series,
+        &scope_data.surfaces3d,
+        traces,
+        false,
+    );
+    assert_eq!(scene.lines.len(), 0, "grid row must not render as a line");
+    assert_eq!(
+        scene.surfaces.len(),
+        1,
+        "grid row should render as a surface"
+    );
+    let surface = &scene.surfaces[0];
+    assert_eq!(surface.rows, 65);
+    assert_eq!(surface.cols, 65);
+    let mid = 32 * surface.cols + 32;
+    let p = surface.positions[mid];
+    assert!((p[0] - 0.5).abs() < 0.02);
+    assert!((p[1] - 10.5).abs() < 0.02);
+    assert!((p[2] - 5.25).abs() < 0.15);
+
+    // Manual Line mode disables automatic surface construction and falls back
+    // to the ordinary pointwise row interpretation.
+    scope_mut(&mut bed, 0).xyz_series[0].mode = liveplot::data::scene3d::XyzRowMode::Line;
+    let traces = &bed.harness.state().traces_data;
+    let scope_data = scope(&bed, 0);
+    let scene = build_scene(
+        &scope_data.xyz_series,
+        &scope_data.surfaces3d,
+        traces,
+        false,
+    );
+    assert_eq!(scene.surfaces.len(), 0);
+}
+
+#[test]
+fn rolling_xt_math_grid_uses_time_as_vertical_axis() {
+    use liveplot::data::math::{MathKind, MathTrace};
+    use liveplot::data::scene3d::{build_scene, Axis3DSource, Color3DSource, XyzSeriesBinding};
+    use liveplot::panels::MathPanel;
+
+    let mut bed = make_test_bed();
+    feed_spec(
+        &bed,
+        "input",
+        &SignalSpec::Constant { v: 1.0 },
+        10,
+        10.0,
+        0.0,
+    );
+    {
+        let s = scope_mut(&mut bed, 0);
+        s.scope_type = ScopeType::XYZScope;
+        s.x_axis.bounds = (-1.0, 1.0);
+        s.x_axis.auto_fit = false;
+        s.time_window = 0.5;
+        s.xyz_series.push(XyzSeriesBinding {
+            x: Axis3DSource::Trace(TraceRef("x".into())),
+            y: Axis3DSource::Time,
+            z: Axis3DSource::Trace(TraceRef("rolling".into())),
+            color: Color3DSource::Z,
+            ..Default::default()
+        });
+    }
+    {
+        let mp = find_panel_mut::<MathPanel>(&mut bed).unwrap();
+        mp.set_math_traces(vec![MathTrace::new(
+            TraceRef("rolling".into()),
+            MathKind::Formula { expr: "x+t".into() },
+        )]);
+    }
+    steps(&mut bed, 4);
+
+    let traces = &bed.harness.state().traces_data;
+    let grid = traces
+        .math_grids
+        .get(&TraceRef("rolling".into()))
+        .expect("x+t should produce an x/t grid");
+    assert_eq!(grid.horizontal_axis, liveplot::data::axis1d::GlobalAxis::X);
+    assert_eq!(grid.vertical_axis, liveplot::data::axis1d::GlobalAxis::T);
+    let scope = scope(&bed, 0);
+    let scene = build_scene(&scope.xyz_series, &scope.surfaces3d, traces, false);
+    assert_eq!(scene.surfaces.len(), 1);
+    let first = scene.surfaces[0].positions[0];
+    assert!((first[0] + 1.0).abs() < 1e-9);
+    assert!(first[1] >= 0.0);
+    assert!((first[2] - (first[0] + first[1])).abs() < 1e-9);
 }
 
 #[test]

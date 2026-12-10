@@ -232,7 +232,27 @@ impl Panel for MathPanel {
         // output is itself volatile.
         let mut volatile: std::collections::HashSet<TraceRef> =
             data.traces.view_trace_names.clone();
+        let math_defs_snapshot = self.math_traces.clone();
         for def in self.math_traces.iter_mut() {
+            // Formulas with two independent global-axis dependencies are
+            // multidimensional scalar fields, not ordinary time series.
+            // Refresh their shared grid before any scope consumes it. Static
+            // grids are reused internally until the axis ranges change.
+            crate::data::math_grid::refresh_math_grid(
+                def,
+                &math_defs_snapshot,
+                data.traces,
+                false,
+                crate::data::math_grid::AUTO_GRID_AXIS_SAMPLES,
+            );
+            if data.traces.math_grids.contains_key(&def.name)
+                && matches!(def.kind, MathKind::Formula { .. })
+            {
+                // The Cartesian field is the meaningful representation. Do
+                // not also evaluate a misleading pointwise 1-D union output.
+                data.traces.clear_trace(&def.name);
+                continue;
+            }
             let volatile_in = def.input_trace_names().iter().any(|n| {
                 volatile.contains(n)
                     || data

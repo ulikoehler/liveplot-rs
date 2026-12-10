@@ -27,7 +27,6 @@ pub enum Axis3DSource {
     Constant(f64),
 }
 
-
 /// Source for the scalar fourth/color axis.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub enum Color3DSource {
@@ -47,6 +46,18 @@ pub enum Color3DSource {
     Expression(String),
 }
 
+/// User override for automatic XYZ row classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum XyzRowMode {
+    /// Infer line vs. surface from trace shapes and math-axis dependencies.
+    #[default]
+    Auto,
+    /// Force pointwise line/trajectory construction.
+    Line,
+    /// Force surface construction when a compatible surface input exists.
+    Surface,
+}
+
 /// One streamed XYZ line definition.
 #[derive(Debug, Clone)]
 pub struct XyzSeriesBinding {
@@ -61,6 +72,8 @@ pub struct XyzSeriesBinding {
     /// is stride-decimated while preserving both endpoints.
     pub max_render_points: usize,
     pub visible: bool,
+    /// Automatic classification can be overridden for ambiguous rows.
+    pub mode: XyzRowMode,
 }
 
 impl Default for XyzSeriesBinding {
@@ -74,6 +87,7 @@ impl Default for XyzSeriesBinding {
             label: String::new(),
             max_render_points: 2_000,
             visible: true,
+            mode: XyzRowMode::Auto,
         }
     }
 }
@@ -578,6 +592,137 @@ pub fn build_line_instance(
     })
 }
 
+fn axis_source_matches_global(
+    src: &Axis3DSource,
+    axis: crate::data::axis1d::GlobalAxis,
+    traces: &TracesCollection,
+) -> bool {
+    use crate::data::axis1d::GlobalAxis;
+    let axis_name = traces.global_axis_names.get(&axis);
+    match src {
+        Axis3DSource::Trace(name) => axis_name.is_some_and(|expected| expected == name),
+        Axis3DSource::Time => axis == GlobalAxis::T,
+        _ => false,
+    }
+}
+
+fn axis_gap_vertex(axis: &crate::data::axis1d::Axis1D, idx: usize) -> bool {
+    let gap_before = idx > 0 && !axis.same_interval(idx - 1, idx);
+    let gap_after = idx + 1 < axis.samples.len() && !axis.same_interval(idx, idx + 1);
+    gap_before || gap_after
+}
+
+/// Build an automatic surface from a shared two-axis math grid.
+///
+/// Detection is intentionally row-based: the row must place the grid's two
+/// independent axes on its X/Y cells and the math trace producing the grid on
+/// Z. Thus `X=x`, `Y=y`, `Z=f(x,y)` becomes a static spatial surface, while
+/// `X=x`, `Y=t`, `Z=f(x,t)` becomes a rolling surface. No separate surface
+/// editor or parametric definition is involved.
+pub fn build_math_grid_surface(
+    binding: &XyzSeriesBinding,
+    traces: &TracesCollection,
+    paused: bool,
+) -> Option<SurfaceInstance3D> {
+    if !binding.visible || !binding.look.visible || binding.mode == XyzRowMode::Line {
+        return None;
+    }
+    let Axis3DSource::Trace(math_name) = &binding.z else {
+        return None;
+    };
+    let grid = traces.math_grids.get(math_name)?;
+    if !axis_source_matches_global(&binding.x, grid.horizontal_axis, traces)
+        || !axis_source_matches_global(&binding.y, grid.vertical_axis, traces)
+    {
+        return None;
+    }
+
+    let rows = grid.height();
+    let cols = grid.width();
+    if rows < 2 || cols < 2 {
+        return None;
+    }
+    let mut positions = Vec::with_capacity(rows * cols);
+    let scalar_color = !matches!(binding.color, Color3DSource::Fixed);
+    let mut color_values = if scalar_color {
+        Vec::with_capacity(rows * cols)
+    } else {
+        Vec::new()
+    };
+    let mut finite_count = 0usize;
+
+    for yi in 0..rows {
+        for xi in 0..cols {
+            let hv = grid.horizontal.samples[xi];
+            let vv = grid.vertical.samples[yi];
+            let z = grid.value(xi, yi);
+            let discontinuous =
+                axis_gap_vertex(&grid.horizontal, xi) || axis_gap_vertex(&grid.vertical, yi);
+            let valid = z.is_finite() && !discontinuous;
+            let pos = if valid {
+                finite_count += 1;
+                [hv, vv, z]
+            } else {
+                [f64::NAN, f64::NAN, f64::NAN]
+            };
+            positions.push(pos);
+
+            if scalar_color {
+                let time = match (grid.horizontal_axis, grid.vertical_axis) {
+                    (crate::data::axis1d::GlobalAxis::T, _) => hv,
+                    (_, crate::data::axis1d::GlobalAxis::T) => vv,
+                    _ => grid.evaluation_time,
+                };
+                let c = match &binding.color {
+                    Color3DSource::Fixed => unreachable!(),
+                    Color3DSource::Z => z,
+                    Color3DSource::Time => time,
+                    Color3DSource::Constant(v) => *v,
+                    Color3DSource::Trace(name) => {
+                        let ctx = SpatialEvalContext {
+                            u: 0.0,
+                            v: 0.0,
+                            t: time,
+                            x: hv,
+                            y: vv,
+                            z,
+                            traces,
+                            paused,
+                        };
+                        ctx.sample_trace_at(name, time).unwrap_or(f64::NAN)
+                    }
+                    Color3DSource::Expression(expr) => parse(expr).ok().map_or(f64::NAN, |ast| {
+                        let mut ctx = SpatialEvalContext {
+                            u: 0.0,
+                            v: 0.0,
+                            t: time,
+                            x: hv,
+                            y: vv,
+                            z,
+                            traces,
+                            paused,
+                        };
+                        eval_spatial(&ast, &mut ctx)
+                    }),
+                };
+                color_values.push(c);
+            }
+        }
+    }
+
+    if finite_count == 0 {
+        return None;
+    }
+    Some(SurfaceInstance3D {
+        label: xyz_series_label(binding),
+        rows,
+        cols,
+        geometry: SurfaceGeometry3D::Mesh,
+        positions,
+        color_values,
+    })
+}
+
 /// Evaluation context for multidimensional spatial expressions.
 pub struct SpatialEvalContext<'a> {
     pub u: f64,
@@ -874,6 +1019,22 @@ pub fn build_scene(
 ) -> Scene3D {
     let mut scene = Scene3D::default();
     for binding in bindings {
+        if let Some(surface) = build_math_grid_surface(binding, traces, paused) {
+            for &p in &surface.positions {
+                extend_bounds(&mut scene.bounds, p);
+            }
+            for &c in &surface.color_values {
+                extend_color_bounds(&mut scene.color_bounds, c);
+            }
+            scene.surfaces.push(surface);
+            continue;
+        }
+        if binding.mode == XyzRowMode::Surface {
+            // A forced surface row has no line fallback; an incompatible
+            // surface input should be visibly empty rather than silently
+            // changing geometry type.
+            continue;
+        }
         if let Some(line) = build_line_instance(binding, traces, paused) {
             for &p in &line.positions {
                 extend_bounds(&mut scene.bounds, p);

@@ -1,5 +1,6 @@
 //! TraceRef and TracesCollection: trace identity and data management.
 
+use crate::data::axis1d::{Axis1D, GlobalAxis};
 use crate::data::trace_look::TraceLook;
 use crate::sink::PlotCommand;
 use serde::{Deserialize, Serialize};
@@ -142,6 +143,19 @@ pub struct TracesCollection {
     /// semantics — e.g. the math panel's incremental evaluation — must treat
     /// them as volatile inputs.
     pub view_trace_names: HashSet<TraceRef>,
+    /// Structured multi-interval representation of the currently published
+    /// global axes. The pseudo-traces expose the same samples as ordinary
+    /// `[v, v]` buffers; this metadata preserves interval holes for math
+    /// grids, lines, and surfaces.
+    pub global_axes: HashMap<GlobalAxis, Axis1D>,
+    /// Display names currently used for global axes. These are normally
+    /// `x`/`y`/`z`/`t`, but may be the `axis-*` fallback when a user trace
+    /// already occupies the preferred short name.
+    pub global_axis_names: HashMap<GlobalAxis, TraceRef>,
+    /// Shared multidimensional scalar-field results keyed by math trace name.
+    /// These are computed once by the math panel and consumed by every XYZ
+    /// scope that assigns the corresponding math trace.
+    pub math_grids: HashMap<TraceRef, crate::data::math_grid::MathGrid2D>,
 }
 
 impl Default for TracesCollection {
@@ -159,6 +173,9 @@ impl Default for TracesCollection {
             pending_display_names: HashMap::new(),
             vectors: crate::data::vector::VectorRegistry::default(),
             view_trace_names: HashSet::new(),
+            global_axes: HashMap::new(),
+            global_axis_names: HashMap::new(),
+            math_grids: HashMap::new(),
         }
     }
 }
@@ -563,8 +580,12 @@ impl TracesCollection {
     }
 
     pub fn take_snapshot(&mut self) {
-        for trace in self.traces.values_mut() {
-            trace.take_snapshot();
+        for (name, trace) in self.traces.iter_mut() {
+            // Generated axis pseudo-traces are view state, not acquired data;
+            // snapshotting them would only duplicate buffers every pause.
+            if !self.view_trace_names.contains(name) {
+                trace.take_snapshot();
+            }
         }
     }
 
@@ -585,14 +606,20 @@ impl TracesCollection {
     }
 
     pub fn clear_all(&mut self) {
-        for trace in self.traces.values_mut() {
-            trace.clear_all();
+        for (name, trace) in self.traces.iter_mut() {
+            // Clear user/streamed data only. Global axis pseudo-traces are
+            // regenerated from scope view state and do not represent data to
+            // discard.
+            if !self.view_trace_names.contains(name) {
+                trace.clear_all();
+            }
         }
     }
 
     pub fn remove_trace(&mut self, name: &TraceRef) {
         self.traces.remove(name);
         self.view_trace_names.remove(name);
+        self.math_grids.remove(name);
     }
 
     pub fn get_trace_or_new(&mut self, name: &TraceRef) -> &mut TraceData {

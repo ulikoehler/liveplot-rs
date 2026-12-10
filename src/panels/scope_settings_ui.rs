@@ -713,6 +713,26 @@ impl ScopeSettingsUiPanel {
                 .id_salt(("xyz_series_advanced", scope_id, idx))
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
+                        ui.label("Mode:");
+                        let selected = match series.mode {
+                            crate::data::scene3d::XyzRowMode::Auto => "Auto",
+                            crate::data::scene3d::XyzRowMode::Line => "Line",
+                            crate::data::scene3d::XyzRowMode::Surface => "Surface",
+                        };
+                        egui::ComboBox::from_id_salt(("xyz_row_mode", scope_id, idx))
+                            .selected_text(selected)
+                            .show_ui(ui, |ui| {
+                                for (mode, label) in [
+                                    (crate::data::scene3d::XyzRowMode::Auto, "Auto"),
+                                    (crate::data::scene3d::XyzRowMode::Line, "Line"),
+                                    (crate::data::scene3d::XyzRowMode::Surface, "Surface"),
+                                ] {
+                                    if ui.selectable_label(series.mode == mode, label).clicked() {
+                                        series.mode = mode;
+                                        *scope_changed = true;
+                                    }
+                                }
+                            });
                         *scope_changed |= Self::edit_axis3d(ui, "X", &mut series.x, 86.0);
                         *scope_changed |= Self::edit_axis3d(ui, "Y", &mut series.y, 86.0);
                         *scope_changed |= Self::edit_axis3d(ui, "Z", &mut series.z, 86.0);
@@ -1059,10 +1079,7 @@ impl ScopeSettingsUiPanel {
                 ICON_EXPAND_LESS
             };
             if ui
-                .add(
-                    egui::Label::new(collapse_icon.codepoint)
-                        .sense(egui::Sense::click()),
-                )
+                .add(egui::Label::new(collapse_icon.codepoint).sense(egui::Sense::click()))
                 .on_hover_text(if collapsed {
                     "Expand scope"
                 } else {
@@ -1119,40 +1136,6 @@ impl ScopeSettingsUiPanel {
                     self.rename_focus_scope = Some(scope_id);
                 }
             }
-
-            match scope.scope_type {
-                ScopeType::XYScope => {
-                    ui.checkbox(&mut scope.view_x_trace, "x-trace")
-                        .on_hover_text(format!(
-                            "Add an \"x-{}\" trace of the current x-axis view to the trace list",
-                            scope.name
-                        ));
-                    ui.checkbox(&mut scope.view_y_trace, "y-trace")
-                        .on_hover_text(format!(
-                            "Add a \"y-{}\" trace of the current y-axis view to the trace list",
-                            scope.name
-                        ));
-                }
-                ScopeType::XYZScope => {
-                    for (enabled, prefix, axis) in [
-                        (&mut scope.view_x_trace, "x", "x"),
-                        (&mut scope.view_y_trace, "y", "y"),
-                        (&mut scope.view_z_trace, "z", "z"),
-                    ] {
-                        ui.checkbox(enabled, format!("{prefix}-trace"))
-                            .on_hover_text(format!(
-                                "Add a \"{prefix}-{}\" trace of the current {axis}-axis view to the trace list",
-                                scope.name
-                            ));
-                    }
-                }
-                ScopeType::TimeScope => {}
-            }
-            ui.checkbox(&mut scope.view_time_trace, "t-trace")
-                .on_hover_text(format!(
-                    "Add a \"t-{}\" trace of the current data-time window to the trace list",
-                    scope.name
-                ));
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui

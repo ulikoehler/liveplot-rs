@@ -10,7 +10,11 @@ use crate::harness::*;
 use crate::signals::{gen, SignalSpec};
 
 fn trace_count(bed: &TestBed) -> usize {
-    bed.harness.state().traces_data.traces_iter().count()
+    let traces = &bed.harness.state().traces_data;
+    traces
+        .traces_iter()
+        .filter(|(name, _)| !traces.view_trace_names.contains(*name))
+        .count()
 }
 
 #[test]
@@ -65,7 +69,13 @@ fn high_rate_single_trace() {
         .state()
         .traces_data
         .traces_iter()
-        .next()
+        .find(|(name, _)| {
+            !bed.harness
+                .state()
+                .traces_data
+                .view_trace_names
+                .contains(*name)
+        })
         .map(|(_, t)| t.live.len());
     assert_eq!(len, Some(10_000));
 }
@@ -93,7 +103,13 @@ fn many_point_msgs_drain_per_frame() {
         .state()
         .traces_data
         .traces_iter()
-        .next()
+        .find(|(name, _)| {
+            !bed.harness
+                .state()
+                .traces_data
+                .view_trace_names
+                .contains(*name)
+        })
         .map(|(_, t)| t.live.len());
     assert_eq!(len, Some(20_000));
 }

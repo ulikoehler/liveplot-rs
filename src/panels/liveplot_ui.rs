@@ -1,5 +1,6 @@
 use super::scope_ui::ScopePanel;
 use crate::app::ScreenshotCropTarget;
+use crate::data::axis1d::{Axis1D, GlobalAxis};
 use crate::data::data::{ScreenshotRequest, ScreenshotTarget};
 use crate::data::scope::{ScopeData, ScopeType};
 use crate::data::traces::{TraceRef, TracesCollection};
@@ -9,7 +10,7 @@ use egui_tiles::{
     Behavior, Container, Linear, LinearDir, SimplificationOptions, TabState, Tabs, Tile, TileId,
     Tiles, Tree, UiResponse,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 pub struct LiveplotPanel {
     tree: Tree<ScopePanel>,
@@ -152,64 +153,94 @@ impl LiveplotPanel {
         }
     }
 
-    /// Number of samples spanning a view-axis trace.
+    /// Number of samples spanning a global axis trace. Multi-interval axes
+    /// distribute this budget over their intervals proportional to width.
     const VIEW_TRACE_SAMPLES: usize = 512;
 
-    /// Regenerate view-axis traces (`x-<scope>`, `y-<scope>`, `z-<scope>`
-    /// and `t-<scope>`) for every scope that has them enabled, and drop the
-    /// ones no longer wanted.
+    /// Regenerate the single global axis pseudo-traces (`x`, `y`, `z`, `t`)
+    /// and drop panel-maintained axis traces that are no longer needed.
     ///
-    /// Each trace holds identity samples `[v, v]` over the scope's current
-    /// axis bounds, so it works both as an axis member (its y-values *are*
-    /// the axis coordinates, and its timestamps match math outputs that were
-    /// computed on the same grid) and as a math/formula input (`{x-scope}`
-    /// evaluates to the view coordinate). XYZ scopes can publish all three
-    /// spatial axes; `t-<scope>` publishes the current data-time window so
-    /// computed XYZ lines can use time like any other trace.
+    /// Unlike the earlier per-scope `x-<scope>` publication, these axes are
+    /// shared by all scopes and math definitions. Spatial axes exist when a
+    /// scope type needs them; `t` exists whenever any scope exists. Ranges
+    /// from multiple scopes are merged into multi-interval [`Axis1D`] grids:
+    /// overlapping or nearly overlapping ranges share one interval, while
+    /// far-apart ranges remain disjoint and contain no wasted samples in the
+    /// gap.
     ///
     /// Called once per frame from `update_data`; bounds are read from the
     /// previous frame's render, so pan/zoom is tracked with one frame of lag.
     pub fn sync_view_traces(&mut self, traces: &mut TracesCollection) {
-        let mut wanted: Vec<(TraceRef, Vec<[f64; 2]>)> = Vec::new();
-        for pane in self.scope_panels_mut() {
+        let latest_data_time = Self::latest_real_data_time(traces);
+        let mut ranges: HashMap<GlobalAxis, Vec<(f64, f64)>> = HashMap::new();
+        let mut any_scope = false;
+
+        for pane in self.scope_panels() {
             let s = pane.get_data();
-            let spatial_axes: &[(&str, bool, (f64, f64))] = match s.scope_type {
-                ScopeType::XYScope => &[
-                    ("x", s.view_x_trace, s.x_axis.bounds),
-                    ("y", s.view_y_trace, s.y_axis.bounds),
-                ],
-                ScopeType::XYZScope => &[
-                    ("x", s.view_x_trace, s.x_axis.bounds),
-                    ("y", s.view_y_trace, s.y_axis.bounds),
-                    ("z", s.view_z_trace, s.z_axis.bounds),
-                ],
-                ScopeType::TimeScope => &[],
-            };
-            for (prefix, enabled, bounds) in spatial_axes {
-                if !enabled {
-                    continue;
+            any_scope = true;
+            ranges
+                .entry(GlobalAxis::T)
+                .or_default()
+                .push(Self::time_view_bounds(s, latest_data_time));
+            match s.scope_type {
+                ScopeType::XYScope => {
+                    ranges
+                        .entry(GlobalAxis::X)
+                        .or_default()
+                        .push(s.x_axis.bounds);
+                    ranges
+                        .entry(GlobalAxis::Y)
+                        .or_default()
+                        .push(s.y_axis.bounds);
                 }
-                wanted.push((
-                    TraceRef(format!("{prefix}-{}", s.name)),
-                    Self::view_axis_points(*bounds),
-                ));
-            }
-            if s.view_time_trace {
-                wanted.push((
-                    TraceRef(format!("t-{}", s.name)),
-                    Self::view_axis_points(Self::time_view_bounds(s, traces)),
-                ));
+                ScopeType::XYZScope => {
+                    ranges
+                        .entry(GlobalAxis::X)
+                        .or_default()
+                        .push(s.x_axis.bounds);
+                    ranges
+                        .entry(GlobalAxis::Y)
+                        .or_default()
+                        .push(s.y_axis.bounds);
+                    ranges
+                        .entry(GlobalAxis::Z)
+                        .or_default()
+                        .push(s.z_axis.bounds);
+                }
+                ScopeType::TimeScope => {}
             }
         }
+        if !any_scope {
+            ranges.clear();
+        }
+
+        let mut wanted: Vec<(TraceRef, Vec<[f64; 2]>)> = Vec::new();
+        let mut global_axes = HashMap::new();
+        let mut global_axis_names = HashMap::new();
+        for axis in [GlobalAxis::X, GlobalAxis::Y, GlobalAxis::Z, GlobalAxis::T] {
+            let Some(axis_ranges) = ranges.get(&axis) else {
+                continue;
+            };
+            let axis1d = Axis1D::from_ranges(axis_ranges.iter().copied(), Self::VIEW_TRACE_SAMPLES);
+            if axis1d.samples.is_empty() {
+                continue;
+            }
+            let name = TraceRef(Self::global_axis_trace_name(axis, traces));
+            wanted.push((name.clone(), axis1d.identity_points()));
+            global_axes.insert(axis, axis1d);
+            global_axis_names.insert(axis, name);
+        }
+        traces.global_axes = global_axes;
+        traces.global_axis_names = global_axis_names;
+
         wanted.sort_by(|a, b| a.0 .0.cmp(&b.0 .0));
         wanted.dedup_by(|a, b| a.0 == b.0);
-
         let wanted_names: HashSet<TraceRef> = wanted.iter().map(|(n, _)| n.clone()).collect();
 
-        // Drop view traces that are no longer wanted (flag switched off,
-        // scope deleted, renamed, or switched back to time mode).  The set
-        // of panel-maintained names lives on `TracesCollection` so other
-        // consumers (e.g. the math panel) can tell volatile inputs apart.
+        // Drop panel-maintained axis traces that are no longer wanted (scope
+        // type removed, fallback name changed, or an old per-scope axis trace
+        // from a migrated session). The set lives on `TracesCollection` so
+        // consumers such as the math panel can treat these inputs as volatile.
         let stale: Vec<TraceRef> = traces
             .view_trace_names
             .difference(&wanted_names)
@@ -223,53 +254,65 @@ impl LiveplotPanel {
             let is_new = traces.get_trace(&name).is_none();
             let tr = traces.get_trace_or_new(&name);
             if is_new {
-                tr.info = "axis view".to_string();
+                tr.info = "global axis".to_string();
             }
             tr.set_live_points(&points);
             traces.view_trace_names.insert(name);
         }
     }
 
-    /// Bounds used for the published `t-<scope>` time axis. Time scopes use
-    /// their visible time range directly. Other scopes use the newest real
-    /// data timestamp and the scope time window; previously generated view
-    /// traces are deliberately ignored to avoid feedback into themselves.
-    fn time_view_bounds(
-        scope: &crate::data::scope::ScopeData,
-        traces: &TracesCollection,
-    ) -> (f64, f64) {
-        if scope.scope_type == ScopeType::TimeScope {
-            return scope.x_axis.bounds;
+    /// Choose the display name for a global axis. Preferred short names are
+    /// used unless a real user trace already occupies them; in that case the
+    /// deterministic `axis-*` fallback is used. If both names collide, a
+    /// numbered fallback keeps the internal axis from overwriting user data.
+    fn global_axis_trace_name(axis: GlobalAxis, traces: &TracesCollection) -> String {
+        let preferred = axis.preferred_name();
+        let preferred_ref = TraceRef(preferred.to_string());
+        let preferred_is_user_trace = traces.contains_key(&preferred_ref)
+            && !traces.view_trace_names.contains(&preferred_ref);
+        if !preferred_is_user_trace {
+            return preferred.to_string();
         }
-        let latest = traces
+
+        let fallback = axis.fallback_name().to_string();
+        let fallback_ref = TraceRef(fallback.clone());
+        if !traces.contains_key(&fallback_ref) || traces.view_trace_names.contains(&fallback_ref) {
+            return fallback;
+        }
+        for idx in 2..100 {
+            let candidate = format!("{}-{idx}", axis.fallback_name());
+            let candidate_ref = TraceRef(candidate.clone());
+            if !traces.contains_key(&candidate_ref) {
+                return candidate;
+            }
+        }
+        format!("{}-overflow", axis.fallback_name())
+    }
+
+    /// Latest timestamp of non-view input data. Previously generated axis
+    /// traces are deliberately ignored to avoid feedback into themselves.
+    fn latest_real_data_time(traces: &TracesCollection) -> Option<f64> {
+        traces
             .traces_iter()
             .filter(|(name, _)| !traces.view_trace_names.contains(*name))
             .filter_map(|(_, tr)| tr.live.back().map(|p| p[0]))
             .fold(None, |acc: Option<f64>, t| {
                 Some(acc.map_or(t, |v| v.max(t)))
-            });
+            })
+    }
+
+    /// Time range contributed by one scope to the global `t` axis. Time
+    /// scopes use their visible time range directly. Other scope types use
+    /// the newest real data timestamp and their configured time window.
+    fn time_view_bounds(scope: &crate::data::scope::ScopeData, latest: Option<f64>) -> (f64, f64) {
+        if scope.scope_type == ScopeType::TimeScope {
+            return scope.x_axis.bounds;
+        }
         if let Some(latest) = latest {
             (latest - scope.time_window.max(1e-9), latest)
         } else {
             (0.0, scope.time_window.max(1e-9))
         }
-    }
-
-    /// Identity samples `[v, v]` over `bounds` — `N` evenly spaced points
-    /// from `lo` to `hi` inclusive.
-    fn view_axis_points(bounds: (f64, f64)) -> Vec<[f64; 2]> {
-        let (lo, hi) = bounds;
-        let n = Self::VIEW_TRACE_SAMPLES;
-        (0..n)
-            .map(|i| {
-                let v = if n <= 1 || hi <= lo {
-                    lo
-                } else {
-                    lo + (hi - lo) * i as f64 / (n - 1) as f64
-                };
-                [v, v]
-            })
-            .collect()
     }
 
     pub fn render_menu(&mut self, ui: &mut Ui, traces: &mut TracesCollection, collapsed: bool) {

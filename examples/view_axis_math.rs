@@ -2,13 +2,12 @@
 //!
 //! What it demonstrates
 //! - An XY scope ("phase") draws a Lissajous curve from two streamed traces.
-//! - The scope's `x-trace` / `y-trace` options materialize `x-phase` /
-//!   `y-phase` identity traces spanning the *current axis bounds*.
+//! - The shared global `x` / `y` axis traces span the combined current axis bounds.
 //! - Math defs consume those view coordinates:
-//!   * `sineX` — `sin({x-phase})`  → replots sin over whatever x-range is visible
-//!   * `cosY`  — `cos({y-phase})`  → same for the y axis
-//! - Both curves are paired back into the scope as `(x-phase, sineX)` and
-//!   `(y-phase, cosY)`, so pan/zooming the view reshapes them live: the
+//!   * `sineX` — `sin({x})`  → replots sin over whatever x-range is visible
+//!   * `cosY`  — `cos({y})`  → same for the y axis
+//! - Both curves are paired back into the scope as `(x, sineX)` and
+//!   `(y, cosY)`, so pan/zooming the view reshapes them live: the
 //!   math outputs are fully recomputed whenever the view trace's timestamps
 //!   shift (view traces are volatile inputs, not append-only streams).
 //!
@@ -74,13 +73,13 @@ fn install_math_defs(plot: &mut LivePlotPanel) {
         MathTrace::new(
             TraceRef::new("sineX"),
             MathKind::Formula {
-                expr: "sin({x-phase})".to_string(),
+                expr: "sin({x})".to_string(),
             },
         ),
         MathTrace::new(
             TraceRef::new("cosY"),
             MathKind::Formula {
-                expr: "cos({y-phase})".to_string(),
+                expr: "cos({y})".to_string(),
             },
         ),
     ];
@@ -116,25 +115,22 @@ fn main() -> eframe::Result<()> {
 
     let mut plot = LivePlotPanel::new(rx);
     {
-        // Configure the default scope as an XY scope with both view traces
-        // enabled, auto-fit on (turns off permanently on first manual zoom),
+        // Configure the default scope as an XY scope with auto-fit on (turns off permanently on first manual zoom),
         // and the three pairs: data curve + the two math overlays.
         let s = &mut plot.liveplot_panel.get_data_mut()[0];
         s.scope_type = ScopeType::XYScope;
         s.name = "phase".to_string();
-        s.view_x_trace = true;
-        s.view_y_trace = true;
         s.x_axis.auto_fit = true;
         s.y_axis.auto_fit = true;
         // Seed trace_order with the view/math traces; when the streamed `u`
         // /`v` traces auto-assign they append to the end and the XY scope
-        // rebuilds consecutive pairs — yielding exactly (x-phase,sineX),
-        // (y-phase,cosY), (u,v).  The explicit pairs below cover the
+        // rebuilds consecutive pairs — yielding exactly (x,sineX),
+        // (y,cosY), (u,v).  The explicit pairs below cover the
         // not-yet-arrived case and are replaced by the identical rebuild.
         s.trace_order = vec![
-            TraceRef::new("x-phase"),
+            TraceRef::new("x"),
             TraceRef::new("sineX"),
-            TraceRef::new("y-phase"),
+            TraceRef::new("y"),
             TraceRef::new("cosY"),
         ];
         s.xy_pairs.push((
@@ -143,12 +139,12 @@ fn main() -> eframe::Result<()> {
             Default::default(),
         ));
         s.xy_pairs.push((
-            Some(TraceRef::new("x-phase")),
+            Some(TraceRef::new("x")),
             Some(TraceRef::new("sineX")),
             Default::default(),
         ));
         s.xy_pairs.push((
-            Some(TraceRef::new("y-phase")),
+            Some(TraceRef::new("y")),
             Some(TraceRef::new("cosY")),
             Default::default(),
         ));

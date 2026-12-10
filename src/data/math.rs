@@ -24,7 +24,7 @@
 //!
 //! See individual functions and types for more detailed documentation and per-line notes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -33,6 +33,7 @@ use serde::{Deserialize, Serialize};
 /// This is just a thin wrapper around `String` used to make math trace definitions
 /// more explicit. The inner string must match a key present in the `sources` map
 /// passed to computation routines.
+use crate::data::axis1d::GlobalAxis;
 use crate::data::traces::TraceRef;
 use crate::data::vector::{element_name_at, VectorRegistry, VectorShape};
 
@@ -61,6 +62,75 @@ pub struct BiquadParams {
 pub enum MinMaxMode {
     Min,
     Max,
+}
+
+/// Transitive dependency of a math result on the shared global axes.
+///
+/// The bits intentionally describe semantic dependency rather than syntax:
+/// both a reference to the published axis trace (`{x}`) and the canonical
+/// spatial variable (`x`) count as an x dependency. `t` is set either by the
+/// published time axis or by the bare formula timestamp variable. Ordinary
+/// streaming inputs are marked separately because they make a result
+/// time-series-like even when no explicit global `t` axis is used.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AxisDependency {
+    pub x: bool,
+    pub y: bool,
+    pub z: bool,
+    pub t: bool,
+    /// The formula uses the bare timestamp variable `t` (rather than only the
+    /// published `{t}` trace). Grid evaluation treats this as time-dependent.
+    pub time_variable: bool,
+    /// Depends on at least one ordinary streamed/user trace or stateful math
+    /// operation input.
+    pub streaming_data: bool,
+}
+
+impl AxisDependency {
+    pub fn merge(&mut self, other: Self) {
+        self.x |= other.x;
+        self.y |= other.y;
+        self.z |= other.z;
+        self.t |= other.t;
+        self.time_variable |= other.time_variable;
+        self.streaming_data |= other.streaming_data;
+    }
+
+    /// Number of independent global axes referenced by the result. This is
+    /// the primary input to automatic XYZ line/surface classification.
+    pub fn axis_count(self) -> usize {
+        self.x as usize + self.y as usize + self.z as usize + self.t as usize
+    }
+
+    /// True when the dependency set contains no global axes.
+    pub fn is_time_series_only(self) -> bool {
+        self.axis_count() == 0
+    }
+}
+
+fn accumulate_intrinsic_expr_dependency(expr: &crate::data::expr::Expr, dep: &mut AxisDependency) {
+    use crate::data::expr::{Expr, SpatialVar};
+    match expr {
+        Expr::Time => {
+            dep.t = true;
+            dep.time_variable = true;
+        }
+        Expr::Spatial(SpatialVar::X) => dep.x = true,
+        Expr::Spatial(SpatialVar::Y) => dep.y = true,
+        Expr::Spatial(SpatialVar::Z) => dep.z = true,
+        Expr::Spatial(_) => {}
+        Expr::Neg(inner) | Expr::Group(inner) => accumulate_intrinsic_expr_dependency(inner, dep),
+        Expr::Bin(_, left, right) => {
+            accumulate_intrinsic_expr_dependency(left, dep);
+            accumulate_intrinsic_expr_dependency(right, dep);
+        }
+        Expr::Call(_, args) => {
+            for arg in args {
+                accumulate_intrinsic_expr_dependency(arg, dep);
+            }
+        }
+        Expr::Num(_) | Expr::Const(_, _) | Expr::Trace(_) => {}
+    }
 }
 
 /// Filter kind presets and custom option.
@@ -263,8 +333,8 @@ impl VectorOp {
                 }
             }
             VectorOp::Dot { a, sa, b, sb } => {
-                let vectors = matches!(sa, VectorShape::Vector(_))
-                    && matches!(sb, VectorShape::Vector(_));
+                let vectors =
+                    matches!(sa, VectorShape::Vector(_)) && matches!(sb, VectorShape::Vector(_));
                 if !vectors || sa != sb {
                     return Err(format!(
                         "dot product needs two equal-length vectors: {} is {}, {} is {}",
@@ -926,12 +996,10 @@ impl MathTrace {
     pub fn output_group_shape(&self, vectors: &VectorRegistry) -> Option<VectorShape> {
         match &self.kind {
             MathKind::VectorOp { op } => op.output_shape(),
-            MathKind::Formula { expr } => crate::data::expr::parse(expr)
-                .ok()
-                .and_then(|ast| {
-                    ast.infer_shape(&|n| vectors.group(n).map(|g| g.shape))
-                        .to_vector_shape()
-                }),
+            MathKind::Formula { expr } => crate::data::expr::parse(expr).ok().and_then(|ast| {
+                ast.infer_shape(&|n| vectors.group(n).map(|g| g.shape))
+                    .to_vector_shape()
+            }),
             _ => None,
         }
     }
@@ -986,9 +1054,7 @@ impl MathTrace {
         };
 
         let inferred = ast.infer_shape(&|n| vectors.group(n).map(|g| g.shape));
-        let out_shape = inferred
-            .to_vector_shape()
-            .unwrap_or(VectorShape::Vector(1));
+        let out_shape = inferred.to_vector_shape().unwrap_or(VectorShape::Vector(1));
         let is_scalar_out = inferred.to_vector_shape().is_none();
         let out_names: Vec<TraceRef> = if is_scalar_out {
             vec![self.name.clone()]
@@ -1030,7 +1096,10 @@ impl MathTrace {
                             .filter_map(|e| sources.get(e).map(|v| v.as_slice()))
                             .collect::<Vec<_>>()
                     } else {
-                        sources.get(r).map(|v| vec![v.as_slice()]).unwrap_or_default()
+                        sources
+                            .get(r)
+                            .map(|v| vec![v.as_slice()])
+                            .unwrap_or_default()
                     }
                 })
                 .collect();
@@ -1083,21 +1152,14 @@ impl MathTrace {
                                 sources
                                     .get(el)
                                     .and_then(|s| {
-                                        let idx =
-                                            idx_map.entry(el.clone()).or_insert(0);
-                                        Self::interpolate_value_at(
-                                            t,
-                                            s.as_slice(),
-                                            idx,
-                                        )
+                                        let idx = idx_map.entry(el.clone()).or_insert(0);
+                                        Self::interpolate_value_at(t, s.as_slice(), idx)
                                     })
                                     .unwrap_or(f64::NAN)
                             })
                             .collect();
                         return Some(match g.shape {
-                            VectorShape::Vector(_) => {
-                                crate::data::expr::Value::Vector(vals)
-                            }
+                            VectorShape::Vector(_) => crate::data::expr::Value::Vector(vals),
                             VectorShape::Matrix { rows, cols } => {
                                 crate::data::expr::Value::Matrix {
                                     rows,
@@ -1211,7 +1273,13 @@ impl MathTrace {
 
         for &t in &grid {
             match &op {
-                VectorOp::ElementWise { a, sa, b, sb, op: bop } => {
+                VectorOp::ElementWise {
+                    a,
+                    sa,
+                    b,
+                    sb,
+                    op: bop,
+                } => {
                     for (k, out) in outs.iter_mut().enumerate().take(sa.len()) {
                         let va = eval_at(t, &element_name_at(&a.0, *sa, k));
                         let vb = eval_at(t, &element_name_at(&b.0, *sb, k));
@@ -1266,12 +1334,8 @@ impl MathTrace {
                 }
                 VectorOp::MatMul { a, sa, b, sb } => {
                     let (
-                        VectorShape::Matrix {
-                            rows: ra, cols: ka,
-                        },
-                        VectorShape::Matrix {
-                            rows: kb, cols: cb,
-                        },
+                        VectorShape::Matrix { rows: ra, cols: ka },
+                        VectorShape::Matrix { rows: kb, cols: cb },
                     ) = (*sa, *sb)
                     else {
                         unreachable!("validate() guarantees matrix shapes");
@@ -1297,8 +1361,7 @@ impl MathTrace {
                     };
                     for r in 0..rows {
                         for c in 0..cols {
-                            if let Some(x) = eval_at(t, &element_name_at(&a.0, *sa, r * cols + c))
-                            {
+                            if let Some(x) = eval_at(t, &element_name_at(&a.0, *sa, r * cols + c)) {
                                 push(&mut outs[c * rows + r], t, x);
                             }
                         }
@@ -1465,6 +1528,65 @@ impl MathTrace {
                 .unwrap_or_default(),
             MathKind::VectorOp { op } => op.input_names(),
         }
+    }
+
+    /// Compute the transitive global-axis dependency set for this math trace.
+    ///
+    /// `all_defs` is the complete math definition list, allowing references
+    /// to other math traces to be resolved recursively. `axis_names` maps the
+    /// canonical global axes to their currently published display names; this
+    /// preserves correct classification when a user trace collision forces the
+    /// `axis-x`/`axis-y`/`axis-z`/`axis-t` fallback names.
+    ///
+    /// Dependency cycles are cut rather than recursing forever. Unknown or
+    /// non-math inputs conservatively count as ordinary streaming data.
+    pub fn axis_dependency(
+        &self,
+        all_defs: &[MathTrace],
+        axis_names: &HashMap<GlobalAxis, TraceRef>,
+    ) -> AxisDependency {
+        let defs: HashMap<TraceRef, &MathTrace> =
+            all_defs.iter().map(|def| (def.name.clone(), def)).collect();
+        let mut visiting = HashSet::new();
+        self.axis_dependency_recursive(&defs, axis_names, &mut visiting)
+    }
+
+    fn axis_dependency_recursive(
+        &self,
+        defs: &HashMap<TraceRef, &MathTrace>,
+        axis_names: &HashMap<GlobalAxis, TraceRef>,
+        visiting: &mut HashSet<TraceRef>,
+    ) -> AxisDependency {
+        if !visiting.insert(self.name.clone()) {
+            return AxisDependency::default();
+        }
+
+        let mut dep = AxisDependency::default();
+        let inputs = self.input_trace_names();
+        if let MathKind::Formula { expr } = &self.kind {
+            if let Ok(ast) = crate::data::expr::parse(expr) {
+                accumulate_intrinsic_expr_dependency(&ast, &mut dep);
+            }
+        }
+
+        for input in inputs {
+            if let Some((axis, _)) = axis_names.iter().find(|(_, name)| **name == input) {
+                match axis {
+                    GlobalAxis::X => dep.x = true,
+                    GlobalAxis::Y => dep.y = true,
+                    GlobalAxis::Z => dep.z = true,
+                    GlobalAxis::T => dep.t = true,
+                }
+            } else if let Some(math_input) = defs.get(&input) {
+                let nested = math_input.axis_dependency_recursive(defs, axis_names, visiting);
+                dep.merge(nested);
+            } else {
+                dep.streaming_data = true;
+            }
+        }
+
+        visiting.remove(&self.name);
+        dep
     }
 
     /// Build a human-readable formula description for a math trace.
@@ -1674,5 +1796,77 @@ impl MathTrace {
             b: [b0, b1, b2],
             a: [a0, a1, a2],
         }
+    }
+}
+
+#[cfg(test)]
+mod axis_dependency_tests {
+    use super::*;
+
+    fn axis_names() -> HashMap<GlobalAxis, TraceRef> {
+        [
+            (GlobalAxis::X, TraceRef("x".into())),
+            (GlobalAxis::Y, TraceRef("axis-y".into())),
+            (GlobalAxis::Z, TraceRef("z".into())),
+            (GlobalAxis::T, TraceRef("t".into())),
+        ]
+        .into_iter()
+        .collect()
+    }
+
+    #[test]
+    fn transitive_formula_dependency_uses_canonical_and_fallback_names() {
+        let defs = vec![
+            MathTrace::new(
+                TraceRef("g".into()),
+                MathKind::Formula {
+                    expr: "2*{x} + {axis-y}".into(),
+                },
+            ),
+            MathTrace::new(
+                TraceRef("f".into()),
+                MathKind::Formula {
+                    expr: "sin({g}) + z".into(),
+                },
+            ),
+        ];
+        let dep = defs[1].axis_dependency(&defs, &axis_names());
+        assert!(dep.x && dep.y && dep.z);
+        assert!(!dep.t);
+        assert!(!dep.streaming_data);
+        assert_eq!(dep.axis_count(), 3);
+    }
+
+    #[test]
+    fn bare_time_and_streaming_inputs_are_classified() {
+        let defs = vec![MathTrace::new(
+            TraceRef("f".into()),
+            MathKind::Formula {
+                expr: "{sensor} + sin(t)".into(),
+            },
+        )];
+        let dep = defs[0].axis_dependency(&defs, &axis_names());
+        assert!(dep.t && dep.time_variable && dep.streaming_data);
+        assert_eq!(dep.axis_count(), 1);
+    }
+
+    #[test]
+    fn dependency_cycles_do_not_recurse_forever() {
+        let defs = vec![
+            MathTrace::new(
+                TraceRef("a".into()),
+                MathKind::Formula {
+                    expr: "{b}+1".into(),
+                },
+            ),
+            MathTrace::new(
+                TraceRef("b".into()),
+                MathKind::Formula {
+                    expr: "{a}+{x}".into(),
+                },
+            ),
+        ];
+        let dep = defs[0].axis_dependency(&defs, &axis_names());
+        assert!(dep.x);
     }
 }

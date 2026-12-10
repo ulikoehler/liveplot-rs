@@ -76,7 +76,7 @@ fn pause_and_resume_via_state() {
         .state()
         .traces_data
         .traces_iter()
-        .next()
+        .find(|(n, _)| n.0 == "a")
         .and_then(|(_, t)| t.snap.as_ref().map(|s| s.len()));
     assert_eq!(snap_len, Some(200));
 
@@ -120,7 +120,7 @@ fn clear_all_empties_traces() {
         .state()
         .traces_data
         .traces_iter()
-        .next()
+        .find(|(n, _)| n.0 == "a")
         .map(|(_, t)| t.live.len());
     assert_eq!(len, Some(50));
     // Trigger the ClearAll button in the top bar (label contains "Clear").
@@ -137,14 +137,12 @@ fn clear_all_empties_traces() {
     } else {
         bed.harness.state_mut().traces_data.clear_all();
     }
-    let len = bed
-        .harness
-        .state()
-        .traces_data
+    let traces = &bed.harness.state().traces_data;
+    let len: usize = traces
         .traces_iter()
-        .next()
+        .filter(|(name, _)| !traces.view_trace_names.contains(*name))
         .map(|(_, t)| t.live.len())
-        .unwrap_or(0);
+        .sum();
     assert_eq!(len, 0);
 }
 

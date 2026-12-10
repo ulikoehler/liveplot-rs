@@ -85,11 +85,10 @@ fn ui_topbar_buttons_clickable() {
     // Click "Clear" — clears all live data.
     if click_first_label(&mut bed, "Clear") {
         steps(&mut bed, 3);
-        let len: usize = bed
-            .harness
-            .state()
-            .traces_data
+        let traces = &bed.harness.state().traces_data;
+        let len: usize = traces
             .traces_iter()
+            .filter(|(name, _)| !traces.view_trace_names.contains(*name))
             .map(|(_, t)| t.live.len())
             .sum();
         assert_eq!(len, 0, "Clear click should empty traces");

@@ -1,3 +1,4 @@
+pub mod axis1d;
 pub mod liveplot_data;
 pub use liveplot_data as data;
 pub mod density_render;
@@ -6,6 +7,7 @@ pub mod expr;
 pub mod hotkeys;
 pub mod marker;
 pub mod math;
+pub mod math_grid;
 pub mod measurement;
 pub mod scene3d;
 pub mod scope;

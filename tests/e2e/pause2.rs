@@ -30,7 +30,7 @@ fn explicit_pause_consumed_once() {
         .state()
         .traces_data
         .traces_iter()
-        .next()
+        .find(|(n, _)| n.0 == "a")
         .and_then(|(_, t)| t.snap.as_ref().map(|s| s.len()));
     assert_eq!(snap1, Some(100));
     bed.harness.state_mut().resume_all();
@@ -40,7 +40,7 @@ fn explicit_pause_consumed_once() {
         .state()
         .traces_data
         .traces_iter()
-        .next()
+        .find(|(n, _)| n.0 == "a")
         .and_then(|(_, t)| t.snap.as_ref().map(|s| s.len()));
     assert!(
         snap2.is_none() || snap2 == Some(0),
