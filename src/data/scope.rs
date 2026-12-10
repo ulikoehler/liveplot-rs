@@ -1011,6 +1011,67 @@ impl ScopeData {
         self.fit_y_bounds(traces, not_shrink);
     }
 
+    fn xyz_fit_scene_bounds(
+        &self,
+        traces: &TracesCollection,
+    ) -> (Option<([f64; 3], [f64; 3])>, Option<(f64, f64)>) {
+        if let Some((_, scene)) = &self.scene3d_cache {
+            return (scene.bounds, scene.color_bounds);
+        }
+        let scene = crate::data::scene3d::build_scene(
+            &self.xyz_series,
+            &self.surfaces3d,
+            traces,
+            self.paused,
+        );
+        (scene.bounds, scene.color_bounds)
+    }
+
+    fn momentary_fit_range(lo: f64, hi: f64) -> Option<(f64, f64)> {
+        if !lo.is_finite() || !hi.is_finite() {
+            return None;
+        }
+        if hi > lo {
+            return Some((lo, hi));
+        }
+        if lo == hi {
+            let pad = if lo.abs() > 1.0 { lo.abs() * 0.05 } else { 0.5 };
+            return Some((lo - pad, hi + pad));
+        }
+        None
+    }
+
+    /// Momentarily fit one XYZ spatial axis to the currently visible scene.
+    /// Unlike continuous auto-fit this only writes the manual bounds once and
+    /// deliberately leaves the axis' `auto_fit` checkbox unchanged.
+    pub fn fit_xyz_axis_once(&mut self, traces: &TracesCollection, axis_index: usize) {
+        if axis_index >= 3 {
+            return;
+        }
+        let Some((mins, maxs)) = self.xyz_fit_scene_bounds(traces).0 else {
+            return;
+        };
+        let Some(range) = Self::momentary_fit_range(mins[axis_index], maxs[axis_index]) else {
+            return;
+        };
+        match axis_index {
+            0 => self.x_axis.bounds = range,
+            1 => self.y_axis.bounds = range,
+            _ => self.z_axis.bounds = range,
+        }
+    }
+
+    /// Momentarily fit the scalar color axis once without enabling continuous
+    /// color auto-fit.
+    pub fn fit_xyz_color_once(&mut self, traces: &TracesCollection) {
+        let Some((lo, hi)) = self.xyz_fit_scene_bounds(traces).1 else {
+            return;
+        };
+        if let Some(range) = Self::momentary_fit_range(lo, hi) {
+            self.color_axis.bounds = range;
+        }
+    }
+
     /// Fit an XYZ scope to the current scene. Spatial fitting is performed by
     /// the XYZ renderer because only it knows the joined axis bindings; this
     /// reset re-enables auto-fit, drops smoothed bounds, and recenters the
@@ -1160,5 +1221,44 @@ impl ScopeData {
         } else {
             Some(names.join(", "))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::scene3d::{Color3DSource, XyzSeriesBinding};
+
+    #[test]
+    fn xyz_momentary_fit_writes_bounds_without_enabling_autofit() {
+        let mut traces = TracesCollection::default();
+        for (name, scale) in [("x", 1.0), ("y", 2.0), ("z", -1.0), ("c", 10.0)] {
+            let tr = traces.get_trace_or_new(&TraceRef::new(name));
+            for i in 0..10 {
+                let v = i as f64;
+                tr.live_push([v, v * scale + if name == "c" { 100.0 } else { 10.0 }]);
+            }
+        }
+
+        let mut scope = ScopeData::default();
+        scope.scope_type = ScopeType::XYZScope;
+        scope.x_axis.auto_fit = false;
+        scope.y_axis.auto_fit = false;
+        scope.z_axis.auto_fit = false;
+        scope.color_axis.auto_fit = false;
+        let mut series = XyzSeriesBinding::xyz_traces("x", "y", "z");
+        series.color = Color3DSource::Trace(TraceRef::new("c"));
+        scope.xyz_series.push(series);
+
+        scope.fit_xyz_axis_once(&traces, 1);
+        scope.fit_xyz_axis_once(&traces, 2);
+        scope.fit_xyz_color_once(&traces);
+
+        assert!(!scope.y_axis.auto_fit);
+        assert!(!scope.z_axis.auto_fit);
+        assert!(!scope.color_axis.auto_fit);
+        assert_eq!(scope.y_axis.bounds, (10.0, 28.0));
+        assert_eq!(scope.z_axis.bounds, (1.0, 10.0));
+        assert_eq!(scope.color_axis.bounds, (100.0, 190.0));
     }
 }

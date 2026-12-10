@@ -569,8 +569,7 @@ impl ScopePanel {
                     .clicked()
                 {
                     if self.data.scope_type == ScopeType::XYZScope {
-                        self.data.x_axis.auto_fit = true;
-                        self.data.xyz_stable_bounds = None;
+                        self.data.fit_xyz_axis_once(traces, 0);
                     } else {
                         self.data.fit_x_bounds(traces, false);
                     }
@@ -768,8 +767,7 @@ impl ScopePanel {
                     .clicked()
                 {
                     if self.data.scope_type == ScopeType::XYZScope {
-                        self.data.y_axis.auto_fit = true;
-                        self.data.xyz_stable_bounds = None;
+                        self.data.fit_xyz_axis_once(traces, 1);
                     } else {
                         self.data.fit_y_bounds(traces, false);
                     }
@@ -828,8 +826,7 @@ impl ScopePanel {
                     .on_hover_text("Fit Z to the visible 3D scene")
                     .clicked()
                 {
-                    self.data.z_axis.auto_fit = true;
-                    self.data.xyz_stable_bounds = None;
+                    self.data.fit_xyz_axis_once(traces, 2);
                     ui.close();
                 }
                 if ui
@@ -861,8 +858,7 @@ impl ScopePanel {
                     .on_hover_text("Fit the color axis to visible scalar data")
                     .clicked()
                 {
-                    self.data.color_axis.auto_fit = true;
-                    self.data.xyz_stable_color_bounds = None;
+                    self.data.fit_xyz_color_once(traces);
                     ui.close();
                 }
                 if ui
