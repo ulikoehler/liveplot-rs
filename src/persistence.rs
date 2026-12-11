@@ -922,6 +922,10 @@ pub struct ScopeStateSerde {
     pub xyz_series: Vec<XyzSeriesSerde>,
     #[serde(default)]
     pub surfaces3d: Vec<Surface3DDefSerde>,
+    #[serde(default = "default_true")]
+    pub surface_resolution_auto: bool,
+    #[serde(default = "default_surface_resolution")]
+    pub surface_resolution: usize,
     #[serde(default)]
     pub camera3d: Option<Camera3DStateSerde>,
     pub time_window: f64,
@@ -979,6 +983,8 @@ impl From<&ScopeData> for ScopeStateSerde {
             color_axis: Some(ColorAxisSettingsSerde::from(&s.color_axis)),
             xyz_series: s.xyz_series.iter().map(XyzSeriesSerde::from).collect(),
             surfaces3d: s.surfaces3d.iter().map(Surface3DDefSerde::from).collect(),
+            surface_resolution_auto: s.surface_resolution_auto,
+            surface_resolution: s.surface_resolution,
             camera3d: Some(Camera3DStateSerde::from(&s.camera3d)),
             time_window: s.time_window,
             scope_is_xy: matches!(s.scope_type, ScopeType::XYScope),
@@ -1043,6 +1049,8 @@ impl ScopeStateSerde {
             .into_iter()
             .map(Surface3DDef::from)
             .collect();
+        scope.surface_resolution_auto = self.surface_resolution_auto;
+        scope.surface_resolution = self.surface_resolution.clamp(2, 512);
         if let Some(camera) = self.camera3d {
             scope.camera3d = Camera3DState::from(camera);
         }
@@ -1377,6 +1385,8 @@ impl Default for AppStateSerde {
                 color_axis: None,
                 xyz_series: Vec::new(),
                 surfaces3d: Vec::new(),
+                surface_resolution_auto: true,
+                surface_resolution: default_surface_resolution(),
                 camera3d: None,
                 time_window: 10.0,
                 scope_is_xy: false,

@@ -156,6 +156,10 @@ pub struct TracesCollection {
     /// These are computed once by the math panel and consumed by every XYZ
     /// scope that assigns the corresponding math trace.
     pub math_grids: HashMap<TraceRef, crate::data::math_grid::MathGrid2D>,
+    /// Effective per-axis sample count for shared math grids. XYZ scopes can
+    /// override the adaptive default manually; the highest request wins so one
+    /// cached grid can serve all consumers.
+    pub math_grid_resolution: usize,
 }
 
 impl Default for TracesCollection {
@@ -176,6 +180,7 @@ impl Default for TracesCollection {
             global_axes: HashMap::new(),
             global_axis_names: HashMap::new(),
             math_grids: HashMap::new(),
+            math_grid_resolution: crate::data::math_grid::AUTO_GRID_AXIS_SAMPLES,
         }
     }
 }

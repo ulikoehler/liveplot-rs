@@ -868,6 +868,32 @@ impl ScopePanel {
                     ui.close();
                 }
             });
+
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.strong("Surface");
+                if ui
+                    .checkbox(&mut self.data.surface_resolution_auto, "Auto resolution")
+                    .on_hover_text("Use the adaptive shared math-grid resolution")
+                    .changed()
+                {
+                    self.data.scene3d_cache = None;
+                    ui.close();
+                }
+                if !self.data.surface_resolution_auto {
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut self.data.surface_resolution)
+                                .range(8..=256)
+                                .speed(1.0),
+                        )
+                        .on_hover_text("Manual samples per axis for shared math surfaces")
+                        .changed()
+                    {
+                        self.data.scene3d_cache = None;
+                    }
+                }
+            });
         }
 
         if show_menu_only_options {
@@ -2585,6 +2611,25 @@ impl ScopePanel {
                                 if !self.data.trace_order.iter().any(|t| t == &m) {
                                     self.data.trace_order.push(m);
                                 }
+                            }
+                        }
+                        super::scope_settings_ui::DragItem::TraceGroup {
+                            base,
+                            elements,
+                            ..
+                        } => {
+                            if self.data.scope_type == ScopeType::XYZScope {
+                                // XYZ rows understand declared groups through
+                                // the vector registry. Keep the semantic base
+                                // name here so vector/matrix surface detection
+                                // can see the group instead of many unrelated
+                                // scalar element assignments.
+                                self.data.assign_new_traces(vec![base.clone()], traces);
+                            } else {
+                                // Time and XY scopes remain element-oriented:
+                                // dropping a group preserves the previous
+                                // expanded-drag behavior.
+                                self.data.assign_new_traces(elements.clone(), traces);
                             }
                         }
                         super::scope_settings_ui::DragItem::Trace(trace) => {

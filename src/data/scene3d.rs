@@ -612,6 +612,458 @@ fn axis_gap_vertex(axis: &crate::data::axis1d::Axis1D, idx: usize) -> bool {
     gap_before || gap_after
 }
 
+fn sample_trace_value(
+    traces: &TracesCollection,
+    name: &TraceRef,
+    time: f64,
+    paused: bool,
+) -> Option<f64> {
+    let pts = traces.get_points_ref(name, paused)?;
+    if pts.is_empty() || !time.is_finite() {
+        return None;
+    }
+    let offset = traces.get_trace(name).map_or(0.0, |tr| tr.offset);
+    let mut lo = 0usize;
+    let mut hi = pts.len();
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if pts.get(mid)?[0] <= time {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo == 0 {
+        None
+    } else {
+        pts.get(lo - 1).map(|p| p[1] + offset)
+    }
+}
+
+fn axis_group<'a>(
+    src: &Axis3DSource,
+    traces: &'a TracesCollection,
+) -> Option<&'a crate::data::vector::VectorGroup> {
+    match src {
+        Axis3DSource::Trace(name) => traces.vectors.group(name),
+        _ => None,
+    }
+}
+
+fn group_latest_time(
+    group: &crate::data::vector::VectorGroup,
+    traces: &TracesCollection,
+    paused: bool,
+) -> Option<f64> {
+    group
+        .elements
+        .iter()
+        .filter_map(|name| traces.get_points_ref(name, paused))
+        .filter_map(|pts| pts.back().map(|p| p[0]))
+        .reduce(f64::max)
+}
+
+fn group_values_at(
+    group: &crate::data::vector::VectorGroup,
+    traces: &TracesCollection,
+    time: f64,
+    paused: bool,
+) -> Vec<f64> {
+    group
+        .elements
+        .iter()
+        .map(|name| sample_trace_value(traces, name, time, paused).unwrap_or(f64::NAN))
+        .collect()
+}
+
+/// Current-time 3D polyline represented by three equal-length vector groups.
+///
+/// This is intentionally separate from scalar line construction: the vector
+/// index is the spatial sample dimension, while time selects the current
+/// vector snapshot. It covers rows such as `X=xvec`, `Y=yvec`, `Z=zvec`.
+pub fn build_vector_group_line(
+    binding: &XyzSeriesBinding,
+    traces: &TracesCollection,
+    paused: bool,
+) -> Option<LineInstance3D> {
+    if !binding.visible || !binding.look.visible || binding.mode == XyzRowMode::Surface {
+        return None;
+    }
+    let xg = axis_group(&binding.x, traces)?;
+    let yg = axis_group(&binding.y, traces)?;
+    let zg = axis_group(&binding.z, traces)?;
+    let len = match (xg.shape, yg.shape, zg.shape) {
+        (
+            crate::data::vector::VectorShape::Vector(nx),
+            crate::data::vector::VectorShape::Vector(ny),
+            crate::data::vector::VectorShape::Vector(nz),
+        ) if nx == ny && ny == nz => nx,
+        _ => return None,
+    };
+    if len < 2 {
+        return None;
+    }
+    let latest = [xg, yg, zg]
+        .into_iter()
+        .filter_map(|g| group_latest_time(g, traces, paused))
+        .reduce(f64::max)?;
+    let xs = group_values_at(xg, traces, latest, paused);
+    let ys = group_values_at(yg, traces, latest, paused);
+    let zs = group_values_at(zg, traces, latest, paused);
+    let indices = decimated_indices(len, binding.max_render_points);
+    let scalar_color = !matches!(binding.color, Color3DSource::Fixed);
+    let mut positions = Vec::with_capacity(indices.len());
+    let mut color_values = if scalar_color {
+        Vec::with_capacity(indices.len())
+    } else {
+        Vec::new()
+    };
+    for i in indices {
+        let (x, y, z) = (xs[i], ys[i], zs[i]);
+        if !(x.is_finite() && y.is_finite() && z.is_finite()) {
+            continue;
+        }
+        positions.push([x, y, z]);
+        if scalar_color {
+            let c = match &binding.color {
+                Color3DSource::Fixed => unreachable!(),
+                Color3DSource::Z => z,
+                Color3DSource::Time => latest,
+                Color3DSource::Constant(v) => *v,
+                Color3DSource::Trace(name) => {
+                    sample_trace_value(traces, name, latest, paused).unwrap_or(f64::NAN)
+                }
+                Color3DSource::Expression(expr) => parse(expr).ok().map_or(f64::NAN, |ast| {
+                    let mut ctx = SpatialEvalContext {
+                        u: i as f64,
+                        v: 0.0,
+                        t: latest,
+                        x,
+                        y,
+                        z,
+                        traces,
+                        paused,
+                    };
+                    eval_spatial(&ast, &mut ctx)
+                }),
+            };
+            color_values.push(c);
+        }
+    }
+    if positions.len() < 2 {
+        return None;
+    }
+    Some(LineInstance3D {
+        label: xyz_series_label(binding),
+        positions,
+        color_values,
+        look: binding.look.clone(),
+    })
+}
+
+enum AxisGridValues {
+    Matrix(Vec<f64>),
+    Vector(Vec<f64>),
+    Scalar(f64),
+    Index,
+    Invalid,
+}
+
+impl AxisGridValues {
+    #[inline]
+    fn value(&self, row: usize, col: usize, cols: usize, horizontal: bool) -> f64 {
+        match self {
+            Self::Matrix(v) => v.get(row * cols + col).copied().unwrap_or(f64::NAN),
+            Self::Vector(v) => {
+                let idx = if horizontal { col } else { row };
+                v.get(idx).copied().unwrap_or(f64::NAN)
+            }
+            Self::Scalar(v) => *v,
+            Self::Index => {
+                (if horizontal { col } else { row }) as f64
+            }
+            Self::Invalid => f64::NAN,
+        }
+    }
+}
+
+fn prepare_axis_grid_values(
+    src: &Axis3DSource,
+    rows: usize,
+    cols: usize,
+    horizontal: bool,
+    time: f64,
+    traces: &TracesCollection,
+    paused: bool,
+) -> AxisGridValues {
+    match src {
+        Axis3DSource::None | Axis3DSource::Index => AxisGridValues::Index,
+        Axis3DSource::Time => AxisGridValues::Scalar(time),
+        Axis3DSource::Constant(v) => AxisGridValues::Scalar(*v),
+        Axis3DSource::Trace(name) => {
+            if let Some(group) = traces.vectors.group(name) {
+                let values = group_values_at(group, traces, time, paused);
+                match group.shape {
+                    crate::data::vector::VectorShape::Matrix {
+                        rows: gr,
+                        cols: gc,
+                    } if gr == rows && gc == cols => AxisGridValues::Matrix(values),
+                    crate::data::vector::VectorShape::Vector(n)
+                        if n == if horizontal { cols } else { rows } =>
+                    {
+                        AxisGridValues::Vector(values)
+                    }
+                    _ => AxisGridValues::Invalid,
+                }
+            } else {
+                sample_trace_value(traces, name, time, paused)
+                    .map_or(AxisGridValues::Invalid, AxisGridValues::Scalar)
+            }
+        }
+    }
+}
+
+fn group_surface_color(
+    binding: &XyzSeriesBinding,
+    x: f64,
+    y: f64,
+    z: f64,
+    time: f64,
+    traces: &TracesCollection,
+    paused: bool,
+) -> f64 {
+    match &binding.color {
+        // Surface instances do not carry a fixed RGB color, so the useful
+        // automatic default is height coloring even when the row color is fixed.
+        Color3DSource::Fixed | Color3DSource::Z => z,
+        Color3DSource::Time => time,
+        Color3DSource::Constant(v) => *v,
+        Color3DSource::Trace(name) => {
+            sample_trace_value(traces, name, time, paused).unwrap_or(f64::NAN)
+        }
+        Color3DSource::Expression(expr) => parse(expr).ok().map_or(f64::NAN, |ast| {
+            let mut ctx = SpatialEvalContext {
+                u: 0.0,
+                v: 0.0,
+                t: time,
+                x,
+                y,
+                z,
+                traces,
+                paused,
+            };
+            eval_spatial(&ast, &mut ctx)
+        }),
+    }
+}
+
+/// Current-time matrix/height-field surface.
+///
+/// `Z` must be a declared matrix. X/Y may be same-shaped matrices (parametric
+/// mesh), vectors with column/row lengths (height-field coordinates), scalar
+/// traces/constants/time, or empty/index. Empty axes default to matrix column
+/// and row indices as requested by the unified row design.
+pub fn build_matrix_group_surface(
+    binding: &XyzSeriesBinding,
+    traces: &TracesCollection,
+    paused: bool,
+) -> Option<SurfaceInstance3D> {
+    if !binding.visible || !binding.look.visible || binding.mode == XyzRowMode::Line {
+        return None;
+    }
+    let zg = axis_group(&binding.z, traces)?;
+    let crate::data::vector::VectorShape::Matrix { rows, cols } = zg.shape else {
+        return None;
+    };
+    if rows < 2 || cols < 2 {
+        return None;
+    }
+    let latest = group_latest_time(zg, traces, paused)?;
+    let zvalues = group_values_at(zg, traces, latest, paused);
+    let xv = prepare_axis_grid_values(&binding.x, rows, cols, true, latest, traces, paused);
+    let yv = prepare_axis_grid_values(&binding.y, rows, cols, false, latest, traces, paused);
+
+    // CPU tessellation guard. Matrix groups can be much larger than a useful
+    // realtime CPU mesh; stride-decimation preserves endpoints and shape.
+    let row_ids = decimated_indices(rows, rows.min(256));
+    let col_ids = decimated_indices(cols, cols.min(256));
+    let out_rows = row_ids.len();
+    let out_cols = col_ids.len();
+    let mut positions = Vec::with_capacity(out_rows * out_cols);
+    let mut color_values = Vec::with_capacity(out_rows * out_cols);
+    let mut finite_count = 0usize;
+    for &r in &row_ids {
+        for &c in &col_ids {
+            let z = zvalues.get(r * cols + c).copied().unwrap_or(f64::NAN);
+            let x = xv.value(r, c, cols, true);
+            let y = yv.value(r, c, cols, false);
+            let valid = x.is_finite() && y.is_finite() && z.is_finite();
+            if valid {
+                finite_count += 1;
+                positions.push([x, y, z]);
+            } else {
+                positions.push([f64::NAN, f64::NAN, f64::NAN]);
+            }
+            color_values.push(group_surface_color(
+                binding, x, y, z, latest, traces, paused,
+            ));
+        }
+    }
+    if finite_count == 0 {
+        return None;
+    }
+    Some(SurfaceInstance3D {
+        label: xyz_series_label(binding),
+        rows: out_rows,
+        cols: out_cols,
+        geometry: SurfaceGeometry3D::Mesh,
+        positions,
+        color_values,
+    })
+}
+
+fn longest_element_points<'a>(
+    group: &'a crate::data::vector::VectorGroup,
+    traces: &'a TracesCollection,
+    paused: bool,
+) -> Option<&'a std::collections::VecDeque<[f64; 2]>> {
+    group
+        .elements
+        .iter()
+        .filter_map(|name| traces.get_points_ref(name, paused))
+        .max_by_key(|pts| pts.len())
+        .filter(|pts| !pts.is_empty())
+}
+
+/// Time-history surfaces represented directly by vector groups.
+///
+/// Supported automatic forms are:
+/// - `X=index/empty`, `Y=time`, `Z=vector` → rolling waterfall mesh
+/// - `X=x-vector`, `Y=y-vector`, `Z=time` → stacked XY snapshot row-lines
+pub fn build_vector_time_surface(
+    binding: &XyzSeriesBinding,
+    traces: &TracesCollection,
+    paused: bool,
+) -> Option<SurfaceInstance3D> {
+    if !binding.visible || !binding.look.visible || binding.mode == XyzRowMode::Line {
+        return None;
+    }
+
+    // Rolling waterfall: element index horizontally, time vertically.
+    if matches!(binding.x, Axis3DSource::None | Axis3DSource::Index)
+        && matches!(binding.y, Axis3DSource::Time)
+    {
+        if let Some(zg) = axis_group(&binding.z, traces) {
+            if let crate::data::vector::VectorShape::Vector(n) = zg.shape {
+                if n >= 2 {
+                    let master = longest_element_points(zg, traces, paused)?;
+                    let col_ids = decimated_indices(n, n.min(256));
+                    let row_ids = decimated_indices(master.len(), master.len().min(160));
+                    let rows = row_ids.len();
+                    let cols = col_ids.len();
+                    if rows >= 2 && cols >= 2 {
+                        let mut positions = Vec::with_capacity(rows * cols);
+                        let mut color_values = Vec::with_capacity(rows * cols);
+                        let mut finite_count = 0usize;
+                        for &ri in &row_ids {
+                            let time = master.get(ri)?[0];
+                            for (out_c, &element_idx) in col_ids.iter().enumerate() {
+                                let z = sample_trace_value(
+                                    traces,
+                                    &zg.elements[element_idx],
+                                    time,
+                                    paused,
+                                )
+                                .unwrap_or(f64::NAN);
+                                let x = out_c as f64;
+                                let y = time;
+                                if z.is_finite() {
+                                    finite_count += 1;
+                                    positions.push([x, y, z]);
+                                } else {
+                                    positions.push([f64::NAN, f64::NAN, f64::NAN]);
+                                }
+                                color_values.push(group_surface_color(
+                                    binding, x, y, z, time, traces, paused,
+                                ));
+                            }
+                        }
+                        if finite_count > 0 {
+                            return Some(SurfaceInstance3D {
+                                label: xyz_series_label(binding),
+                                rows,
+                                cols,
+                                geometry: SurfaceGeometry3D::Mesh,
+                                positions,
+                                color_values,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Stacked XY snapshots: two equal-length vectors spatially, time on Z.
+    if matches!(binding.z, Axis3DSource::Time) {
+        let xg = axis_group(&binding.x, traces)?;
+        let yg = axis_group(&binding.y, traces)?;
+        let n = match (xg.shape, yg.shape) {
+            (
+                crate::data::vector::VectorShape::Vector(nx),
+                crate::data::vector::VectorShape::Vector(ny),
+            ) if nx == ny => nx,
+            _ => return None,
+        };
+        if n < 2 {
+            return None;
+        }
+        let master = longest_element_points(xg, traces, paused)
+            .or_else(|| longest_element_points(yg, traces, paused))?;
+        let col_ids = decimated_indices(n, n.min(256));
+        let row_ids = decimated_indices(master.len(), master.len().min(128));
+        let rows = row_ids.len();
+        let cols = col_ids.len();
+        if rows < 2 || cols < 2 {
+            return None;
+        }
+        let mut positions = Vec::with_capacity(rows * cols);
+        let mut color_values = Vec::with_capacity(rows * cols);
+        let mut finite_count = 0usize;
+        for &ri in &row_ids {
+            let time = master.get(ri)?[0];
+            for &element_idx in &col_ids {
+                let x = sample_trace_value(traces, &xg.elements[element_idx], time, paused)
+                    .unwrap_or(f64::NAN);
+                let y = sample_trace_value(traces, &yg.elements[element_idx], time, paused)
+                    .unwrap_or(f64::NAN);
+                let z = time;
+                if x.is_finite() && y.is_finite() {
+                    finite_count += 1;
+                    positions.push([x, y, z]);
+                } else {
+                    positions.push([f64::NAN, f64::NAN, f64::NAN]);
+                }
+                color_values.push(group_surface_color(
+                    binding, x, y, z, time, traces, paused,
+                ));
+            }
+        }
+        if finite_count == 0 {
+            return None;
+        }
+        return Some(SurfaceInstance3D {
+            label: xyz_series_label(binding),
+            rows,
+            cols,
+            geometry: SurfaceGeometry3D::RowLines,
+            positions,
+            color_values,
+        });
+    }
+    None
+}
+
 /// Build an automatic surface from a shared two-axis math grid.
 ///
 /// Detection is intentionally row-based: the row must place the grid's two
@@ -1019,6 +1471,28 @@ pub fn build_scene(
 ) -> Scene3D {
     let mut scene = Scene3D::default();
     for binding in bindings {
+        if let Some(line) = build_vector_group_line(binding, traces, paused) {
+            for &p in &line.positions {
+                extend_bounds(&mut scene.bounds, p);
+            }
+            for &c in &line.color_values {
+                extend_color_bounds(&mut scene.color_bounds, c);
+            }
+            scene.lines.push(line);
+            continue;
+        }
+        if let Some(surface) = build_matrix_group_surface(binding, traces, paused)
+            .or_else(|| build_vector_time_surface(binding, traces, paused))
+        {
+            for &p in &surface.positions {
+                extend_bounds(&mut scene.bounds, p);
+            }
+            for &c in &surface.color_values {
+                extend_color_bounds(&mut scene.color_bounds, c);
+            }
+            scene.surfaces.push(surface);
+            continue;
+        }
         if let Some(surface) = build_math_grid_surface(binding, traces, paused) {
             for &p in &surface.positions {
                 extend_bounds(&mut scene.bounds, p);
@@ -1357,4 +1831,111 @@ mod tests {
         assert_eq!(surface.positions[3][2], 8.0);
         assert_eq!(surface.positions[6][2], 10.0);
     }
+
+    #[test]
+    fn xyz_vector_groups_form_current_time_polyline() {
+        let mut traces = TracesCollection::default();
+        for base in ["xv", "yv", "zv"] {
+            traces
+                .vectors
+                .declare(base, crate::data::vector::VectorShape::Vector(3));
+        }
+        for i in 0..3 {
+            add_trace(&mut traces, &format!("xv[{i}]"), &[[0.0, i as f64], [1.0, i as f64 + 1.0]]);
+            add_trace(&mut traces, &format!("yv[{i}]"), &[[0.0, 0.0], [1.0, i as f64]]);
+            add_trace(&mut traces, &format!("zv[{i}]"), &[[0.0, 0.0], [1.0, 2.0 * i as f64]]);
+        }
+        let binding = XyzSeriesBinding {
+            x: Axis3DSource::Trace(TraceRef::new("xv")),
+            y: Axis3DSource::Trace(TraceRef::new("yv")),
+            z: Axis3DSource::Trace(TraceRef::new("zv")),
+            ..Default::default()
+        };
+        let scene = build_scene(&[binding], &[], &traces, false);
+        assert_eq!(scene.lines.len(), 1);
+        assert!(scene.surfaces.is_empty());
+        assert_eq!(scene.lines[0].positions.len(), 3);
+        assert_eq!(scene.lines[0].positions[1], [2.0, 1.0, 2.0]);
+    }
+
+    #[test]
+    fn matrix_z_group_with_empty_xy_becomes_indexed_heightfield() {
+        let mut traces = TracesCollection::default();
+        traces
+            .vectors
+            .declare("hm", crate::data::vector::VectorShape::Matrix { rows: 2, cols: 2 });
+        for (r, c, v) in [(0, 0, 1.0), (0, 1, 2.0), (1, 0, 3.0), (1, 1, 4.0)] {
+            add_trace(&mut traces, &format!("hm[{r},{c}]"), &[[0.0, v], [1.0, v + 10.0]]);
+        }
+        let binding = XyzSeriesBinding {
+            z: Axis3DSource::Trace(TraceRef::new("hm")),
+            ..Default::default()
+        };
+        let scene = build_scene(&[binding], &[], &traces, false);
+        assert_eq!(scene.surfaces.len(), 1);
+        let surface = &scene.surfaces[0];
+        assert_eq!((surface.rows, surface.cols), (2, 2));
+        assert_eq!(surface.positions[0], [0.0, 0.0, 11.0]);
+        assert_eq!(surface.positions[3], [1.0, 1.0, 14.0]);
+    }
+
+    #[test]
+    fn vector_z_with_index_and_time_becomes_rolling_waterfall() {
+        let mut traces = TracesCollection::default();
+        traces
+            .vectors
+            .declare("sig", crate::data::vector::VectorShape::Vector(3));
+        for element in 0..3 {
+            let pts: Vec<[f64; 2]> = (0..5)
+                .map(|t| [t as f64, element as f64 + t as f64 * 0.1])
+                .collect();
+            add_trace(&mut traces, &format!("sig[{element}]"), &pts);
+        }
+        let binding = XyzSeriesBinding {
+            x: Axis3DSource::Index,
+            y: Axis3DSource::Time,
+            z: Axis3DSource::Trace(TraceRef::new("sig")),
+            ..Default::default()
+        };
+        let scene = build_scene(&[binding], &[], &traces, false);
+        assert_eq!(scene.surfaces.len(), 1);
+        let surface = &scene.surfaces[0];
+        assert_eq!(surface.geometry, SurfaceGeometry3D::Mesh);
+        assert_eq!((surface.rows, surface.cols), (5, 3));
+        assert_eq!(surface.positions[0], [0.0, 0.0, 0.0]);
+        assert_eq!(surface.positions[14], [2.0, 4.0, 2.4]);
+    }
+
+    #[test]
+    fn xy_vectors_with_time_axis_become_snapshot_row_lines() {
+        let mut traces = TracesCollection::default();
+        traces
+            .vectors
+            .declare("xs", crate::data::vector::VectorShape::Vector(2));
+        traces
+            .vectors
+            .declare("ys", crate::data::vector::VectorShape::Vector(2));
+        for element in 0..2 {
+            let xs: Vec<[f64; 2]> = (0..4).map(|t| [t as f64, element as f64]).collect();
+            let ys: Vec<[f64; 2]> = (0..4)
+                .map(|t| [t as f64, element as f64 + t as f64])
+                .collect();
+            add_trace(&mut traces, &format!("xs[{element}]"), &xs);
+            add_trace(&mut traces, &format!("ys[{element}]"), &ys);
+        }
+        let binding = XyzSeriesBinding {
+            x: Axis3DSource::Trace(TraceRef::new("xs")),
+            y: Axis3DSource::Trace(TraceRef::new("ys")),
+            z: Axis3DSource::Time,
+            ..Default::default()
+        };
+        let scene = build_scene(&[binding], &[], &traces, false);
+        assert_eq!(scene.surfaces.len(), 1);
+        let surface = &scene.surfaces[0];
+        assert_eq!(surface.geometry, SurfaceGeometry3D::RowLines);
+        assert_eq!((surface.rows, surface.cols), (4, 2));
+        assert_eq!(surface.positions[0][2], 0.0);
+        assert_eq!(surface.positions[2][2], 1.0);
+    }
+
 }

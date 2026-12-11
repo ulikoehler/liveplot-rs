@@ -450,7 +450,16 @@ fn scene_revision(data: &ScopeData, traces: &TracesCollection) -> u64 {
     referenced.sort();
     referenced.dedup();
     for name in referenced {
-        hash_trace_state(&mut h, traces, &name, data.paused);
+        if let Some(group) = traces.vectors.group(&name) {
+            // A group base usually has no scalar trace data of its own. Expand
+            // it here so streaming any element invalidates the XYZ scene cache.
+            group.shape.len().hash(&mut h);
+            for element in &group.elements {
+                hash_trace_state(&mut h, traces, element, data.paused);
+            }
+        } else {
+            hash_trace_state(&mut h, traces, &name, data.paused);
+        }
     }
     h.finish()
 }

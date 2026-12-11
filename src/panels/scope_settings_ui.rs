@@ -1,18 +1,17 @@
 use crate::data::data::LivePlotRequests;
-use crate::data::scene3d::{
-    Axis3DSource, Color3DSource, ColorMap3D, Surface3DDef, SurfaceGeometry3D, SurfaceTimeMode3D,
-    XyzSeriesBinding,
-};
+use crate::data::scene3d::{Axis3DSource, Color3DSource, XyzSeriesBinding};
 use crate::data::scope::{AxisType, LegendPosition, ScopeData, ScopeType, TimeFormat, ValueFormat};
 use crate::data::trace_look::TraceLook;
 use crate::data::traces::TraceRef;
 use crate::data::traces::TracesCollection;
+use crate::data::vector::VectorShape;
 use crate::icons::{
     ICON_DELETE, ICON_DRAG_INDICATOR, ICON_EDIT, ICON_EXPAND_LESS, ICON_EXPAND_MORE, ICON_PALETTE,
 };
 use eframe::egui;
 use egui::{Color32, Id, Ui};
 use egui_dnd::dnd;
+use egui_table::{HeaderRow as EgHeaderRow, Table, TableDelegate};
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 
@@ -22,6 +21,14 @@ use std::hash::Hash;
 #[derive(Clone, Debug)]
 pub enum DragItem {
     Trace(TraceRef),
+    /// A declared vector/matrix group dragged as one semantic unit. Time and
+    /// XY targets flatten it to element traces; XYZ targets keep the base name
+    /// so shape-aware line/surface detection remains possible.
+    TraceGroup {
+        base: TraceRef,
+        shape: VectorShape,
+        elements: Vec<TraceRef>,
+    },
     XyPair {
         x: Option<TraceRef>,
         y: Option<TraceRef>,
@@ -34,6 +41,7 @@ impl DragItem {
     pub fn trace_refs(&self) -> Vec<TraceRef> {
         match self {
             DragItem::Trace(t) => vec![t.clone()],
+            DragItem::TraceGroup { elements, .. } => elements.clone(),
             DragItem::XyPair { x, y, .. } => x.iter().chain(y.iter()).cloned().collect(),
         }
     }
@@ -41,6 +49,7 @@ impl DragItem {
     pub fn label(&self) -> String {
         match self {
             DragItem::Trace(t) => t.0.clone(),
+            DragItem::TraceGroup { base, shape, .. } => format!("{} ({})", base, shape.label()),
             DragItem::XyPair { x, y, .. } => match (x, y) {
                 (Some(x), Some(y)) => format!("{} vs {}", y.0, x.0),
                 (Some(x), None) => format!("(empty) vs {}", x.0),
@@ -378,7 +387,12 @@ impl ScopeSettingsUiPanel {
         payload: &DragPayload,
         traces_collection: &TracesCollection,
     ) {
-        let moved = payload.trace_refs();
+        let mut moved = payload.trace_refs();
+        for item in &payload.items {
+            if let DragItem::TraceGroup { base, .. } = item {
+                moved.push(base.clone());
+            }
+        }
         if moved.is_empty() {
             return;
         }
@@ -423,6 +437,7 @@ impl ScopeSettingsUiPanel {
         for item in payload.items.iter() {
             let mut members: Vec<TraceRef> = match item {
                 DragItem::Trace(t) => vec![t.clone()],
+                DragItem::TraceGroup { base, .. } => vec![base.clone()],
                 DragItem::XyPair { x, y, .. } => {
                     [x.clone(), y.clone()].into_iter().flatten().collect()
                 }
@@ -596,6 +611,12 @@ impl ScopeSettingsUiPanel {
     /// arrive: axis fields accept `trace-name`, `t`, `index`, or a number;
     /// color accepts `fixed`, `z`, `t`, a number, a trace name, or
     /// `expr:<formula>`.
+    /// Render the XYZ assignment rows as a real `egui_table`.
+    ///
+    /// The table owns column sizing/alignment and virtualization. Advanced
+    /// non-table settings remain in per-row collapsing sections below because
+    /// table rows use a fixed height; assignment cells, visibility, color,
+    /// labels, deletion, drag-out and drop-in all live in the table itself.
     fn render_xyz_scope_editor(
         ui: &mut Ui,
         scope: &mut ScopeData,
@@ -610,106 +631,240 @@ impl ScopeSettingsUiPanel {
         );
 
         let scope_id = scope.id;
-        let available_w = ui.available_width().max(320.0);
-        let chrome_w = 132.0;
-        let cell_w = ((available_w - chrome_w - 34.0) / 4.0).clamp(56.0, 150.0);
+        let mut remove_series = None;
+        let mut pending_drop: Option<(usize, XyzCell, DragPayload)> = None;
 
-        // Header row: the optional fourth channel is deliberately labelled
-        // "Color (fixed)" in its empty state rather than being required.
-        ui.horizontal(|ui| {
-            ui.add_space(chrome_w);
-            for title in ["X", "Y", "Z", "Color"] {
-                ui.allocate_ui(egui::vec2(cell_w, 14.0), |ui| {
+        struct XyzTableDelegate<'a> {
+            scope_id: usize,
+            series: &'a mut Vec<XyzSeriesBinding>,
+            traces: &'a TracesCollection,
+            global_dragging: &'a mut Option<DragPayload>,
+            pending_drop: &'a mut Option<(usize, XyzCell, DragPayload)>,
+            remove_series: &'a mut Option<usize>,
+            changed: &'a mut bool,
+        }
+
+        impl TableDelegate for XyzTableDelegate<'_> {
+            fn header_cell_ui(&mut self, ui: &mut egui::Ui, cell: &egui_table::HeaderCellInfo) {
+                let text = match cell.col_range.start {
+                    2 => "Label",
+                    3 => "X",
+                    4 => "Y",
+                    5 => "Z",
+                    6 => "Color",
+                    _ => "",
+                };
+                if cell.col_range.start >= 3 {
                     ui.centered_and_justified(|ui| {
-                        ui.strong(title);
+                        ui.strong(text);
                     });
+                } else if !text.is_empty() {
+                    ui.add_space(4.0);
+                    ui.strong(text);
+                }
+            }
+
+            fn row_ui(&mut self, ui: &mut egui::Ui, _row_nr: u64) {
+                ui.spacing_mut().item_spacing.x = 2.0;
+            }
+
+            fn cell_ui(&mut self, ui: &mut egui::Ui, cell: &egui_table::CellInfo) {
+                let row = cell.row_nr as usize;
+                if row >= self.series.len() {
+                    return;
+                }
+                let drag_active = self.global_dragging.is_some();
+                let series = &mut self.series[row];
+                match cell.col_nr {
+                    0 => {
+                        ui.centered_and_justified(|ui| {
+                            if ui.checkbox(&mut series.visible, "").changed() {
+                                *self.changed = true;
+                            }
+                        });
+                    }
+                    1 => {
+                        ui.centered_and_justified(|ui| {
+                            if ui
+                                .color_edit_button_srgba(&mut series.look.color)
+                                .on_hover_text(
+                                    "Fixed series color (used when the color cell is empty)",
+                                )
+                                .changed()
+                            {
+                                *self.changed = true;
+                            }
+                        });
+                    }
+                    2 => {
+                        let width = ui.available_width().max(24.0);
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut series.label)
+                                    .desired_width(width)
+                                    .hint_text("label"),
+                            )
+                            .changed()
+                        {
+                            *self.changed = true;
+                        }
+                    }
+                    3..=5 => {
+                        let (cell_kind, salt, axis) = match cell.col_nr {
+                            3 => (XyzCell::X, "x", &mut series.x),
+                            4 => (XyzCell::Y, "y", &mut series.y),
+                            _ => (XyzCell::Z, "z", &mut series.z),
+                        };
+                        if let Some(payload) = ScopeSettingsUiPanel::render_xyz_axis_cell(
+                            ui,
+                            ("xyz_cell", self.scope_id, row, salt),
+                            self.scope_id,
+                            axis,
+                            ui.available_width().max(28.0),
+                            self.global_dragging,
+                            drag_active,
+                            self.traces,
+                            self.changed,
+                        ) {
+                            *self.pending_drop = Some((row, cell_kind, payload));
+                        }
+                    }
+                    6 => {
+                        if let Some(payload) = ScopeSettingsUiPanel::render_xyz_color_cell(
+                            ui,
+                            ("xyz_cell", self.scope_id, row, "color"),
+                            self.scope_id,
+                            &mut series.color,
+                            ui.available_width().max(32.0),
+                            self.global_dragging,
+                            drag_active,
+                            self.traces,
+                            self.changed,
+                        ) {
+                            *self.pending_drop = Some((row, XyzCell::Color, payload));
+                        }
+                    }
+                    7 => {
+                        ui.centered_and_justified(|ui| {
+                            if ui
+                                .small_button(ICON_DELETE.codepoint)
+                                .on_hover_text("Remove this XYZ series")
+                                .clicked()
+                            {
+                                *self.remove_series = Some(row);
+                            }
+                        });
+                    }
+                    _ => {}
+                }
+            }
+
+            fn default_row_height(&self) -> f32 {
+                22.0
+            }
+        }
+
+        let row_count = scope.xyz_series.len();
+        {
+            let mut delegate = XyzTableDelegate {
+                scope_id,
+                series: &mut scope.xyz_series,
+                traces: traces_collection,
+                global_dragging,
+                pending_drop: &mut pending_drop,
+                remove_series: &mut remove_series,
+                changed: scope_changed,
+            };
+            let columns = vec![
+                egui_table::Column::new(24.0)
+                    .range(egui::Rangef::new(22.0, 30.0))
+                    .resizable(false),
+                egui_table::Column::new(30.0)
+                    .range(egui::Rangef::new(28.0, 42.0))
+                    .resizable(false),
+                egui_table::Column::new(72.0).range(egui::Rangef::new(48.0, 140.0)),
+                egui_table::Column::new(104.0).range(egui::Rangef::new(58.0, 240.0)),
+                egui_table::Column::new(104.0).range(egui::Rangef::new(58.0, 240.0)),
+                egui_table::Column::new(104.0).range(egui::Rangef::new(58.0, 240.0)),
+                egui_table::Column::new(104.0).range(egui::Rangef::new(58.0, 240.0)),
+                egui_table::Column::new(28.0)
+                    .range(egui::Rangef::new(26.0, 34.0))
+                    .resizable(false),
+            ];
+            let content_h = 24.0 + row_count as f32 * 22.0 + 4.0;
+            let table_h = content_h.clamp(48.0, 280.0);
+            let width = ui.available_width();
+            let (rect, _) =
+                ui.allocate_exact_size(egui::vec2(width, table_h), egui::Sense::hover());
+            let mut table_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(rect)
+                    .layout(egui::Layout::left_to_right(egui::Align::Min)),
+            );
+            table_ui.style_mut().interaction.selectable_labels = false;
+            Table::new()
+                .id_salt(("xyz_assignment_table", scope_id))
+                .auto_size_mode(egui_table::AutoSizeMode::OnParentResize)
+                .num_rows(row_count as u64)
+                .columns(columns)
+                .headers(vec![EgHeaderRow::new(24.0)])
+                .show(&mut table_ui, &mut delegate);
+        }
+
+        if let Some(idx) = remove_series {
+            scope.xyz_series.remove(idx);
+            *scope_changed = true;
+        }
+
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Add XYZ series").clicked() {
+                scope.xyz_series.push(XyzSeriesBinding {
+                    look: TraceLook::new(scope.xyz_series.len()),
+                    ..Default::default()
                 });
+                *scope_changed = true;
+            }
+            if ui
+                .button("Add XY-time series")
+                .on_hover_text("Preset for a trajectory in (x, y, t); uses the first two traces assigned to this scope when available")
+                .clicked()
+            {
+                let mut series = XyzSeriesBinding {
+                    z: Axis3DSource::Time,
+                    color: Color3DSource::Time,
+                    look: TraceLook::new(scope.xyz_series.len()),
+                    ..Default::default()
+                };
+                if let Some(x) = scope.trace_order.first() {
+                    series.x = Axis3DSource::Trace(x.clone());
+                }
+                if let Some(y) = scope.trace_order.get(1) {
+                    series.y = Axis3DSource::Trace(y.clone());
+                }
+                scope.z_axis.axis_type = AxisType::Time(TimeFormat::default());
+                scope.xyz_series.push(series);
+                *scope_changed = true;
             }
         });
 
-        let mut remove_series = None;
-        let mut pending_drop: Option<(usize, XyzCell, DragPayload)> = None;
-        let drag_active = global_dragging.is_some();
+        if let Some(payload) = Self::render_drop_slot(
+            ui,
+            ("xyz_series_drop_end", scope_id),
+            global_dragging.as_ref(),
+            global_dragging.is_some(),
+            "Drop trace(s) — fills X/Y/Z/color columns",
+        ) {
+            pending_drop = Some((scope.xyz_series.len(), XyzCell::X, payload));
+            *global_dragging = None;
+        }
 
+        // Advanced bindings remain available outside the fixed-height table.
+        // The table is the primary trace-oriented workflow; these editors cover
+        // constants, time/index sources, expressions, mode override and render
+        // limits without making row heights variable.
         for idx in 0..scope.xyz_series.len() {
             let series = &mut scope.xyz_series[idx];
-            ui.horizontal(|ui| {
-                ui.allocate_ui(egui::vec2(18.0, 20.0), |ui| {
-                    if ui.checkbox(&mut series.visible, "").changed() {
-                        *scope_changed = true;
-                    }
-                });
-                ui.allocate_ui(egui::vec2(28.0, 20.0), |ui| {
-                    if ui
-                        .color_edit_button_srgba(&mut series.look.color)
-                        .on_hover_text("Fixed series color (used when the color cell is empty)")
-                        .changed()
-                    {
-                        *scope_changed = true;
-                    }
-                });
-                ui.allocate_ui(egui::vec2(66.0, 20.0), |ui| {
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(&mut series.label)
-                                .desired_width(62.0)
-                                .hint_text("label"),
-                        )
-                        .changed()
-                    {
-                        *scope_changed = true;
-                    }
-                });
-
-                for (cell, axis, salt) in [
-                    (XyzCell::X, &mut series.x, "x"),
-                    (XyzCell::Y, &mut series.y, "y"),
-                    (XyzCell::Z, &mut series.z, "z"),
-                ] {
-                    let cell_drag_active = drag_active || global_dragging.is_some();
-                    if let Some(payload) = Self::render_xyz_axis_cell(
-                        ui,
-                        ("xyz_cell", scope_id, idx, salt),
-                        scope_id,
-                        axis,
-                        cell_w,
-                        global_dragging,
-                        cell_drag_active,
-                        traces_collection,
-                        scope_changed,
-                    ) {
-                        pending_drop = Some((idx, cell, payload));
-                    }
-                }
-                let cell_drag_active = drag_active || global_dragging.is_some();
-                if let Some(payload) = Self::render_xyz_color_cell(
-                    ui,
-                    ("xyz_cell", scope_id, idx, "color"),
-                    scope_id,
-                    &mut series.color,
-                    cell_w,
-                    global_dragging,
-                    cell_drag_active,
-                    traces_collection,
-                    scope_changed,
-                ) {
-                    pending_drop = Some((idx, XyzCell::Color, payload));
-                }
-
-                if ui
-                    .small_button(ICON_DELETE.codepoint)
-                    .on_hover_text("Remove this XYZ series")
-                    .clicked()
-                {
-                    remove_series = Some(idx);
-                }
-            });
-
-            // Advanced bindings remain available for non-trace sources. The
-            // grid above is the trace-oriented XY-style workflow; these text
-            // fields cover constants, time/index sources, expressions, and
-            // numeric render limits without giving up either workflow.
-            egui::CollapsingHeader::new("advanced")
+            egui::CollapsingHeader::new(format!("advanced row {}", idx + 1))
                 .id_salt(("xyz_series_advanced", scope_id, idx))
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
@@ -793,54 +948,6 @@ impl ScopeSettingsUiPanel {
                         }
                     });
                 });
-            ui.separator();
-        }
-
-        if let Some(idx) = remove_series {
-            scope.xyz_series.remove(idx);
-            *scope_changed = true;
-        }
-
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("Add XYZ series").clicked() {
-                scope.xyz_series.push(XyzSeriesBinding {
-                    look: TraceLook::new(scope.xyz_series.len()),
-                    ..Default::default()
-                });
-                *scope_changed = true;
-            }
-            if ui
-                .button("Add XY-time series")
-                .on_hover_text("Preset for a trajectory in (x, y, t); uses the first two traces assigned to this scope when available")
-                .clicked()
-            {
-                let mut series = XyzSeriesBinding {
-                    z: Axis3DSource::Time,
-                    color: Color3DSource::Time,
-                    look: TraceLook::new(scope.xyz_series.len()),
-                    ..Default::default()
-                };
-                if let Some(x) = scope.trace_order.first() {
-                    series.x = Axis3DSource::Trace(x.clone());
-                }
-                if let Some(y) = scope.trace_order.get(1) {
-                    series.y = Axis3DSource::Trace(y.clone());
-                }
-                scope.z_axis.axis_type = AxisType::Time(TimeFormat::default());
-                scope.xyz_series.push(series);
-                *scope_changed = true;
-            }
-        });
-
-        if let Some(payload) = Self::render_drop_slot(
-            ui,
-            ("xyz_series_drop_end", scope_id),
-            global_dragging.as_ref(),
-            drag_active || global_dragging.is_some(),
-            "Drop trace(s) — fills X/Y/Z/color columns",
-        ) {
-            pending_drop = Some((scope.xyz_series.len(), XyzCell::X, payload));
-            *global_dragging = None;
         }
 
         let mut dropped_payload = None;
@@ -874,183 +981,9 @@ impl ScopeSettingsUiPanel {
             *scope_changed = true;
         }
 
-        ui.separator();
-        ui.horizontal_wrapped(|ui| {
-            ui.label(egui::RichText::new("Math surfaces").strong());
-            ui.checkbox(&mut scope.color_axis.enabled, "Color axis");
-            ui.checkbox(&mut scope.color_axis.auto_fit, "Auto color fit");
-            ui.checkbox(&mut scope.color_axis.log_scale, "Log color");
-            ui.label("Map:");
-            let mut colormap = scope.color_axis.colormap;
-            ui.selectable_value(&mut colormap, ColorMap3D::Viridis, "viridis");
-            ui.selectable_value(&mut colormap, ColorMap3D::Turbo, "turbo");
-            ui.selectable_value(&mut colormap, ColorMap3D::Grayscale, "gray");
-            if colormap != scope.color_axis.colormap {
-                scope.color_axis.colormap = colormap;
-                *scope_changed = true;
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Color min/max:");
-            if ui
-                .add(egui::DragValue::new(&mut scope.color_axis.bounds.0).speed(0.1))
-                .changed()
-            {
-                scope.color_axis.auto_fit = false;
-                *scope_changed = true;
-            }
-            if ui
-                .add(egui::DragValue::new(&mut scope.color_axis.bounds.1).speed(0.1))
-                .changed()
-            {
-                scope.color_axis.auto_fit = false;
-                *scope_changed = true;
-            }
-        });
-
-        let mut remove_surface = None;
-        for idx in 0..scope.surfaces3d.len() {
-            let surface = &mut scope.surfaces3d[idx];
-            egui::CollapsingHeader::new(format!("Surface {}: {}", idx + 1, surface.name))
-                .id_salt(("xyz_surface", scope.id, idx))
-                .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.checkbox(&mut surface.visible, "Visible");
-                        ui.label("Name:");
-                        *scope_changed |= ui
-                            .add(egui::TextEdit::singleline(&mut surface.name).desired_width(100.0))
-                            .changed();
-                        if ui.button(ICON_DELETE.codepoint).clicked() {
-                            remove_surface = Some(idx);
-                        }
-                    });
-                    for (label, expr) in [
-                        ("x(u,v,t)", &mut surface.x_expr),
-                        ("y(u,v,t)", &mut surface.y_expr),
-                        ("z(u,v,t)", &mut surface.z_expr),
-                        ("color", &mut surface.color_expr),
-                    ] {
-                        ui.horizontal(|ui| {
-                            ui.label(label);
-                            *scope_changed |= ui
-                                .add(egui::TextEdit::singleline(expr).desired_width(260.0))
-                                .changed();
-                        });
-                    }
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("Rows/cols:");
-                        *scope_changed |= ui
-                            .add(egui::DragValue::new(&mut surface.rows).range(2..=256))
-                            .changed();
-                        *scope_changed |= ui
-                            .add(egui::DragValue::new(&mut surface.cols).range(2..=256))
-                            .changed();
-                        ui.label("u:");
-                        *scope_changed |= ui
-                            .add(egui::DragValue::new(&mut surface.u_range.0).speed(0.1))
-                            .changed();
-                        *scope_changed |= ui
-                            .add(egui::DragValue::new(&mut surface.u_range.1).speed(0.1))
-                            .changed();
-                        ui.label("v:");
-                        *scope_changed |= ui
-                            .add(egui::DragValue::new(&mut surface.v_range.0).speed(0.1))
-                            .changed();
-                        *scope_changed |= ui
-                            .add(egui::DragValue::new(&mut surface.v_range.1).speed(0.1))
-                            .changed();
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("Mode:");
-                        let mut mode = surface.time_mode;
-                        ui.selectable_value(&mut mode, SurfaceTimeMode3D::Static, "static uv");
-                        ui.selectable_value(&mut mode, SurfaceTimeMode3D::Rolling, "rolling time");
-                        ui.selectable_value(&mut mode, SurfaceTimeMode3D::Snapshots, "time snapshots");
-                        if mode != surface.time_mode {
-                            surface.time_mode = mode;
-                            // Natural defaults for the three xy-time interpretations;
-                            // users can still override the draw style below.
-                            surface.geometry = match mode {
-                                SurfaceTimeMode3D::Snapshots => SurfaceGeometry3D::RowLines,
-                                _ => SurfaceGeometry3D::Mesh,
-                            };
-                            *scope_changed = true;
-                        }
-                        ui.label("Draw:");
-                        let mut geometry = surface.geometry;
-                        ui.selectable_value(&mut geometry, SurfaceGeometry3D::Mesh, "mesh");
-                        ui.selectable_value(&mut geometry, SurfaceGeometry3D::RowLines, "row lines");
-                        if geometry != surface.geometry {
-                            surface.geometry = geometry;
-                            *scope_changed = true;
-                        }
-                        ui.label(if mode == SurfaceTimeMode3D::Snapshots {
-                            "snapshot dt:"
-                        } else {
-                            "time window:"
-                        });
-                        *scope_changed |= ui
-                            .add(egui::DragValue::new(&mut surface.time_window).speed(0.1).range(0.0..=1e9))
-                            .changed();
-                    });
-                    ui.small(
-                        "Variables: u,v,t,x,y,z; traces {name}; at({trace},time); vector elements at_elem({vector},u,t)",
-                    );
-                });
-        }
-        if let Some(idx) = remove_surface {
-            scope.surfaces3d.remove(idx);
-            *scope_changed = true;
-        }
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("Add math surface").clicked() {
-                scope.surfaces3d.push(Surface3DDef::default());
-                *scope_changed = true;
-            }
-            let vector_groups: Vec<_> = traces_collection.vectors.groups().collect();
-            if let Some(group) = vector_groups.first() {
-                let base = group.base.0.clone();
-                let n = group.shape.len();
-                if ui
-                    .button("Add vector waterfall")
-                    .on_hover_text(format!(
-                        "Rolling (x,t,z) surface using declared vector `{base}`"
-                    ))
-                    .clicked()
-                {
-                    scope.y_axis.axis_type = AxisType::Time(TimeFormat::default());
-                    scope
-                        .surfaces3d
-                        .push(Surface3DDef::rolling_vector_waterfall(base, n, 10.0));
-                    *scope_changed = true;
-                }
-            }
-            if vector_groups.len() >= 2 {
-                let xbase = vector_groups[0].base.0.clone();
-                let ybase = vector_groups[1].base.0.clone();
-                let n = vector_groups[0]
-                    .shape
-                    .len()
-                    .min(vector_groups[1].shape.len());
-                if ui
-                    .button("Add XY time stack")
-                    .on_hover_text(format!(
-                        "Stacked (x,y) time snapshots using `{xbase}` and `{ybase}`"
-                    ))
-                    .clicked()
-                {
-                    scope.z_axis.axis_type = AxisType::Time(TimeFormat::default());
-                    scope
-                        .surfaces3d
-                        .push(Surface3DDef::stacked_vector_xy_snapshots(
-                            xbase, ybase, n, 32, 0.1,
-                        ));
-                    *scope_changed = true;
-                }
-            }
-        });
         dropped_payload
     }
+
     fn render_scope_settings(
         &mut self,
         ui: &mut Ui,
@@ -1896,6 +1829,8 @@ impl ScopeSettingsUiPanel {
                     }
                 }
             }
+            // Groups are expanded by the caller before placement.
+            DragItem::TraceGroup { .. } => {}
         };
 
         // Consecutive lone traces alternate cells starting at the dropped
@@ -1917,6 +1852,22 @@ impl ScopeSettingsUiPanel {
                         PairCell::Y => {
                             side = PairCell::X;
                             row += 1;
+                        }
+                    }
+                }
+                DragItem::TraceGroup { elements, .. } => {
+                    // XY scopes have no grouped-pair model, so preserve the old
+                    // expanded-drag behavior here: every element becomes a lone
+                    // trace and participates in x/y alternating pair formation.
+                    for element in elements {
+                        let item = DragItem::Trace(element.clone());
+                        place(pairs, row, side, &item);
+                        match side {
+                            PairCell::X => side = PairCell::Y,
+                            PairCell::Y => {
+                                side = PairCell::X;
+                                row += 1;
+                            }
                         }
                     }
                 }

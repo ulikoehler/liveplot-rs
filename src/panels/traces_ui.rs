@@ -650,11 +650,11 @@ impl Panel for TracesPanel {
                                     }
                                     if resp.drag_started() || resp.dragged() {
                                         *self.drag_out = Some(DragPayload {
-                                            items: arrived
-                                                .iter()
-                                                .cloned()
-                                                .map(DragItem::Trace)
-                                                .collect(),
+                                            items: vec![DragItem::TraceGroup {
+                                                base: base.clone(),
+                                                shape,
+                                                elements: arrived.clone(),
+                                            }],
                                             origin_scope_id: None,
                                         });
                                         ui.output_mut(|o| {

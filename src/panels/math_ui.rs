@@ -243,7 +243,7 @@ impl Panel for MathPanel {
                 &math_defs_snapshot,
                 data.traces,
                 false,
-                crate::data::math_grid::AUTO_GRID_AXIS_SAMPLES,
+                data.traces.math_grid_resolution,
             );
             if data.traces.math_grids.contains_key(&def.name)
                 && matches!(def.kind, MathKind::Formula { .. })

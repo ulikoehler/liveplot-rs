@@ -662,6 +662,18 @@ impl LivePlotPanel {
         }
         self.traces_dirty = false;
 
+        // Shared math grids are evaluated once for all XYZ consumers. Automatic
+        // scopes use the adaptive default; manual scopes request a fixed grid
+        // density and the highest request wins.
+        data.traces.math_grid_resolution = data
+            .scope_data
+            .iter()
+            .filter(|scope| scope.scope_type == crate::data::scope::ScopeType::XYZScope)
+            .filter(|scope| !scope.surface_resolution_auto)
+            .map(|scope| scope.surface_resolution.clamp(2, 512))
+            .max()
+            .unwrap_or(crate::data::math_grid::AUTO_GRID_AXIS_SAMPLES);
+
         // Propagate data to every registered sub-panel.
         // We always call update_data so that panels like MathPanel can keep
         // their computed traces up-to-date even when the panel UI is closed.

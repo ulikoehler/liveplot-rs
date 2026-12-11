@@ -262,6 +262,13 @@ pub struct ScopeData {
     pub xyz_series: Vec<XyzSeriesBinding>,
     /// Dense math surface definitions for XYZ scopes.
     pub surfaces3d: Vec<Surface3DDef>,
+    /// Automatic shared-math surfaces use an adaptive resolution by default.
+    /// Disable this to force `surface_resolution` samples per axis.
+    pub surface_resolution_auto: bool,
+    /// Manual per-axis resolution request for math-driven surfaces. Multiple
+    /// scopes share one cache, so the highest manual request is evaluated and
+    /// lower-resolution consumers can render a subset of it.
+    pub surface_resolution: usize,
     /// Orbit camera state for XYZ scopes.
     pub camera3d: Camera3DState,
     /// Revision-keyed CPU scene cache for XYZ scopes. Transient runtime state.
@@ -385,6 +392,8 @@ impl Default for ScopeData {
             color_axis: ColorAxisSettings::default(),
             xyz_series: Vec::new(),
             surfaces3d: Vec::new(),
+            surface_resolution_auto: true,
+            surface_resolution: crate::data::math_grid::AUTO_GRID_AXIS_SAMPLES,
             camera3d: Camera3DState::default(),
             scene3d_cache: None,
             xyz_stable_bounds: None,
