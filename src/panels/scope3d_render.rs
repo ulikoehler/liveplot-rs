@@ -390,10 +390,18 @@ fn hash_trace_state(
 fn scene_revision(data: &ScopeData, traces: &TracesCollection) -> u64 {
     let mut h = DefaultHasher::new();
     data.paused.hash(&mut h);
+    traces.axis_generation.hash(&mut h);
+    traces.math_grid_generation.hash(&mut h);
     data.xyz_series.len().hash(&mut h);
     let mut referenced = Vec::<TraceRef>::new();
     for series in &data.xyz_series {
         series.visible.hash(&mut h);
+        match series.mode {
+            crate::data::scene3d::XyzRowMode::Auto => 0u8,
+            crate::data::scene3d::XyzRowMode::Line => 1u8,
+            crate::data::scene3d::XyzRowMode::Surface => 2u8,
+        }
+        .hash(&mut h);
         series.max_render_points.hash(&mut h);
         series.label.hash(&mut h);
         series.look.visible.hash(&mut h);
@@ -423,7 +431,17 @@ fn scene_revision(data: &ScopeData, traces: &TracesCollection) -> u64 {
         if let Some(group) = traces.vectors.group(&name) {
             // A group base usually has no scalar trace data of its own. Expand
             // it here so streaming any element invalidates the XYZ scene cache.
-            group.shape.len().hash(&mut h);
+            match group.shape {
+                crate::data::vector::VectorShape::Vector(n) => {
+                    0u8.hash(&mut h);
+                    n.hash(&mut h);
+                }
+                crate::data::vector::VectorShape::Matrix { rows, cols } => {
+                    1u8.hash(&mut h);
+                    rows.hash(&mut h);
+                    cols.hash(&mut h);
+                }
+            }
             for element in &group.elements {
                 hash_trace_state(&mut h, traces, element, data.paused);
             }
@@ -597,7 +615,14 @@ fn append_projected_polyline(
 ) {
     let scalar_colors = !color_values.is_empty();
     let mut prev: Option<(Projected, egui::Color32)> = None;
-    let stride = stride.max(1);
+    // Never stride-decimate a polyline containing explicit break sentinels:
+    // skipping the sentinel would reconnect the two sides of a deliberate
+    // multi-axis hole. Ordinary continuous lines keep the performance stride.
+    let stride = if positions.iter().any(|p| !p.iter().all(|v| v.is_finite())) {
+        1
+    } else {
+        stride.max(1)
+    };
     let include_last = !positions.is_empty() && !(positions.len() - 1).is_multiple_of(stride);
     let indices = (0..positions.len())
         .step_by(stride)

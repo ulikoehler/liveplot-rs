@@ -13,7 +13,7 @@ fn trace_count(bed: &TestBed) -> usize {
     let traces = &bed.harness.state().traces_data;
     traces
         .traces_iter()
-        .filter(|(name, _)| !traces.view_trace_names.contains(*name))
+        .filter(|(name, _)| !traces.axis_trace_names.contains(*name))
         .count()
 }
 
@@ -73,7 +73,7 @@ fn high_rate_single_trace() {
             !bed.harness
                 .state()
                 .traces_data
-                .view_trace_names
+                .axis_trace_names
                 .contains(*name)
         })
         .map(|(_, t)| t.live.len());
@@ -107,7 +107,7 @@ fn many_point_msgs_drain_per_frame() {
             !bed.harness
                 .state()
                 .traces_data
-                .view_trace_names
+                .axis_trace_names
                 .contains(*name)
         })
         .map(|(_, t)| t.live.len());

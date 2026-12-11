@@ -19,6 +19,9 @@ pub struct LiveplotPanel {
     event_ctrl_cache: Option<crate::events::EventController>,
     /// Set to true when a structural change occurs (add/remove scope).
     pub(crate) structure_changed: bool,
+    /// Axis regeneration is briefly frozen after interactive pan/zoom/fit
+    /// changes so dependent math is recomputed once interaction settles.
+    axis_interaction_freeze_until: Option<std::time::Instant>,
 }
 
 impl Default for LiveplotPanel {
@@ -55,6 +58,7 @@ impl LiveplotPanel {
             next_scope_idx: 1,
             event_ctrl_cache: None,
             structure_changed: false,
+            axis_interaction_freeze_until: None,
         }
     }
     /// Get immutable references to all scope data, sorted by id.
@@ -171,6 +175,13 @@ impl LiveplotPanel {
     /// Called once per frame from `update_data`; bounds are read from the
     /// previous frame's render, so pan/zoom is tracked with one frame of lag.
     pub fn sync_view_traces(&mut self, traces: &mut TracesCollection) {
+        if !self.structure_changed
+            && self
+                .axis_interaction_freeze_until
+                .is_some_and(|until| std::time::Instant::now() < until)
+        {
+            return;
+        }
         let latest_data_time = Self::latest_real_data_time(traces);
         let mut ranges: HashMap<GlobalAxis, Vec<(f64, f64)>> = HashMap::new();
         let mut any_scope = false;
@@ -230,6 +241,8 @@ impl LiveplotPanel {
             global_axes.insert(axis, axis1d);
             global_axis_names.insert(axis, name);
         }
+        let mut axes_changed =
+            traces.global_axes != global_axes || traces.global_axis_names != global_axis_names;
         traces.global_axes = global_axes;
         traces.global_axis_names = global_axis_names;
 
@@ -242,22 +255,34 @@ impl LiveplotPanel {
         // from a migrated session). The set lives on `TracesCollection` so
         // consumers such as the math panel can treat these inputs as volatile.
         let stale: Vec<TraceRef> = traces
-            .view_trace_names
+            .axis_trace_names
             .difference(&wanted_names)
             .cloned()
             .collect();
+        if !stale.is_empty() {
+            axes_changed = true;
+        }
         for name in stale {
             traces.remove_trace(&name);
         }
 
         for (name, points) in wanted {
             let is_new = traces.get_trace(&name).is_none();
+            let unchanged = traces.get_trace(&name).is_some_and(|tr| {
+                tr.live.len() == points.len() && tr.live.iter().copied().eq(points.iter().copied())
+            });
             let tr = traces.get_trace_or_new(&name);
             if is_new {
                 tr.info = "global axis".to_string();
             }
-            tr.set_live_points(&points);
-            traces.view_trace_names.insert(name);
+            if !unchanged {
+                tr.set_live_points(&points);
+                axes_changed = true;
+            }
+            traces.axis_trace_names.insert(name);
+        }
+        if axes_changed {
+            traces.axis_generation = traces.axis_generation.wrapping_add(1);
         }
     }
 
@@ -269,14 +294,14 @@ impl LiveplotPanel {
         let preferred = axis.preferred_name();
         let preferred_ref = TraceRef(preferred.to_string());
         let preferred_is_user_trace = traces.contains_key(&preferred_ref)
-            && !traces.view_trace_names.contains(&preferred_ref);
+            && !traces.axis_trace_names.contains(&preferred_ref);
         if !preferred_is_user_trace {
             return preferred.to_string();
         }
 
         let fallback = axis.fallback_name().to_string();
         let fallback_ref = TraceRef(fallback.clone());
-        if !traces.contains_key(&fallback_ref) || traces.view_trace_names.contains(&fallback_ref) {
+        if !traces.contains_key(&fallback_ref) || traces.axis_trace_names.contains(&fallback_ref) {
             return fallback;
         }
         for idx in 2..100 {
@@ -294,7 +319,7 @@ impl LiveplotPanel {
     fn latest_real_data_time(traces: &TracesCollection) -> Option<f64> {
         traces
             .traces_iter()
-            .filter(|(name, _)| !traces.view_trace_names.contains(*name))
+            .filter(|(name, _)| !traces.axis_trace_names.contains(*name))
             .filter_map(|(_, tr)| tr.live.back().map(|p| p[0]))
             .fold(None, |acc: Option<f64>, t| {
                 Some(acc.map_or(t, |v| v.max(t)))
@@ -1132,6 +1157,8 @@ impl LiveplotPanel {
         for tile in self.tree.tiles.tiles_mut() {
             if let Tile::Pane(pane) = tile {
                 if let Some(vc) = pane.take_view_change() {
+                    self.axis_interaction_freeze_until =
+                        Some(std::time::Instant::now() + std::time::Duration::from_millis(150));
                     return Some(vc);
                 }
             }

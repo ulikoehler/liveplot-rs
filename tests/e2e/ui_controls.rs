@@ -88,7 +88,7 @@ fn ui_topbar_buttons_clickable() {
         let traces = &bed.harness.state().traces_data;
         let len: usize = traces
             .traces_iter()
-            .filter(|(name, _)| !traces.view_trace_names.contains(*name))
+            .filter(|(name, _)| !traces.axis_trace_names.contains(*name))
             .map(|(_, t)| t.live.len())
             .sum();
         assert_eq!(len, 0, "Clear click should empty traces");

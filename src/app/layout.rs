@@ -12,12 +12,12 @@
 //! * **[`render_tabs`](LivePlotPanel::render_tabs)** – shared tab-strip + panel-body
 //!   renderer used by the left, right, and bottom sidebars.
 
-use eframe::egui;
-use eframe::egui::scroll_area::{ScrollBarVisibility, ScrollSource};
 use crate::icons::{
     ICON_DELETE_SWEEP, ICON_IMAGE, ICON_PAUSE, ICON_PLAY_ARROW, ICON_REDO, ICON_UNDO,
     ICON_VISIBILITY,
 };
+use eframe::egui;
+use eframe::egui::scroll_area::{ScrollBarVisibility, ScrollSource};
 
 use crate::config::ScopeButton;
 use crate::data::data::LivePlotData;
@@ -628,12 +628,7 @@ impl LivePlotPanel {
             .find_map(|panel| {
                 let any: &dyn Panel = &**panel;
                 any.downcast_ref::<crate::panels::traces_ui::TracesPanel>()
-                    .map(|tp| {
-                        tp.collapsed_groups
-                            .iter()
-                            .map(|t| t.0.clone())
-                            .collect()
-                    })
+                    .map(|tp| tp.collapsed_groups.iter().map(|t| t.0.clone()).collect())
             })
             .unwrap_or_default();
 
@@ -726,7 +721,21 @@ impl LivePlotPanel {
     /// This is used by the undo/redo system and by [`handle_load_state`].
     pub fn apply_state_snapshot(&mut self, loaded: &crate::persistence::AppStateSerde) {
         // Restore all scopes (or fall back to legacy single-scope).
-        let scope_states = loaded.all_scopes();
+        let mut scope_states = loaded.all_scopes();
+        let scope_names: Vec<String> = scope_states
+            .iter()
+            .enumerate()
+            .map(|(position, scope)| {
+                scope
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| format!("Scope {}", scope.id.unwrap_or(position) + 1))
+            })
+            .collect();
+        crate::persistence::migrate_legacy_scope_axis_references(
+            &mut scope_states,
+            &scope_names,
+        );
         if !scope_states.is_empty() {
             self.liveplot_panel.restore_scopes(
                 scope_states,
@@ -799,8 +808,12 @@ impl LivePlotPanel {
             }
             out
         };
-        let new_math_names: std::collections::HashSet<TraceRef> = loaded
-            .math_traces
+        let migrated_math_traces = {
+            let mut defs = loaded.math_traces.clone();
+            crate::persistence::migrate_legacy_view_axis_references(&mut defs, &scope_names);
+            defs
+        };
+        let new_math_names: std::collections::HashSet<TraceRef> = migrated_math_traces
             .iter()
             .map(|mt| mt.name.clone())
             .collect();
@@ -820,12 +833,12 @@ impl LivePlotPanel {
         {
             let any: &mut dyn Panel = &mut **p;
             if let Some(mp) = any.downcast_mut::<crate::panels::math_ui::MathPanel>() {
-                mp.set_math_traces(loaded.math_traces.clone());
+                mp.set_math_traces(migrated_math_traces.clone());
             }
         }
 
         // Update backing trace info strings to match the restored math traces.
-        for mt in &loaded.math_traces {
+        for mt in &migrated_math_traces {
             if let Some(trace) = self.traces_data.get_trace_mut(&mt.name) {
                 trace.info = mt.math_formula_string();
             }

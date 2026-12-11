@@ -134,7 +134,7 @@ impl Axis1D {
         for ((lo, hi), count) in merged.into_iter().zip(counts) {
             let start = samples.len();
             if count <= 1 || hi <= lo {
-                samples.extend(std::iter::repeat(lo).take(count.max(1)));
+                samples.extend(std::iter::repeat_n(lo, count.max(1)));
             } else {
                 for i in 0..count {
                     samples.push(lo + (hi - lo) * i as f64 / (count - 1) as f64);
@@ -154,6 +154,18 @@ impl Axis1D {
     /// Identity pseudo-trace points `[v, v]` for the existing math pipeline.
     pub fn identity_points(&self) -> Vec<[f64; 2]> {
         self.samples.iter().map(|v| [*v, *v]).collect()
+    }
+
+    /// Find the index of an exact axis sample value.
+    ///
+    /// Axis samples are ascending across the concatenated intervals. Degenerate
+    /// zero-width intervals can contain duplicate values, but all duplicates
+    /// belong to the same interval, so any matching index is sufficient for
+    /// discontinuity detection.
+    pub fn sample_index_of_value(&self, value: f64) -> Option<usize> {
+        self.samples
+            .binary_search_by(|probe| probe.total_cmp(&value))
+            .ok()
     }
 
     /// Index of the interval containing sample `sample_idx`.

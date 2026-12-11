@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "fft")]
 use crate::data::fft::FFTWindow;
-use crate::data::math::MathTrace;
+use crate::data::math::{MathKind, MathTrace, VectorOp};
 use crate::data::measurement::Measurement;
 use crate::data::scene3d::{
     Axis3DSource, Camera3DState, Color3DSource, ColorAxisSettings, ColorMap3D, XyzRowMode,
@@ -827,18 +827,6 @@ pub struct ScopeStateSerde {
     /// Scroll-wheel zoom mode for this scope.
     #[serde(default)]
     pub zoom_mode: crate::panels::scope_ui::ZoomMode,
-    /// XY scopes only: emit a `x-<scope>` view-bounds trace each frame.
-    #[serde(default)]
-    pub view_x_trace: bool,
-    /// XY scopes only: emit a `y-<scope>` view-bounds trace each frame.
-    #[serde(default)]
-    pub view_y_trace: bool,
-    /// XYZ scopes only: emit a `z-<scope>` view-bounds trace each frame.
-    #[serde(default)]
-    pub view_z_trace: bool,
-    /// Emit a `t-<scope>` data-time-window trace each frame.
-    #[serde(default)]
-    pub view_time_trace: bool,
 }
 
 impl From<&ScopeData> for ScopeStateSerde {
@@ -877,10 +865,6 @@ impl From<&ScopeData> for ScopeStateSerde {
             pause_on_click: s.pause_on_click,
             controls_in_toolbar: false,
             zoom_mode: crate::panels::scope_ui::ZoomMode::default(),
-            view_x_trace: s.view_x_trace,
-            view_y_trace: s.view_y_trace,
-            view_z_trace: s.view_z_trace,
-            view_time_trace: s.view_time_trace,
         }
     }
 }
@@ -941,10 +925,6 @@ impl ScopeStateSerde {
                 .collect();
         }
         scope.pause_on_click = self.pause_on_click;
-        scope.view_x_trace = self.view_x_trace;
-        scope.view_y_trace = self.view_y_trace;
-        scope.view_z_trace = self.view_z_trace;
-        scope.view_time_trace = self.view_time_trace;
     }
 
     /// Apply stored settings to a full scope panel, including UI-only state.
@@ -1261,10 +1241,6 @@ impl Default for AppStateSerde {
                 name: Some("Scope".to_string()),
                 trace_order: Vec::new(),
                 xy_pairs: Vec::new(),
-                view_x_trace: false,
-                view_y_trace: false,
-                view_z_trace: false,
-                view_time_trace: false,
             }],
             scope_layout: None,
             panels: Vec::new(),
@@ -1327,6 +1303,155 @@ pub fn capture_trace_styles<'a>(
         .collect()
 }
 
+fn legacy_axis_map(scope_names: &[String]) -> std::collections::HashMap<String, String> {
+    let mut axis_map = std::collections::HashMap::new();
+    for scope in scope_names {
+        for (prefix, global) in [("x", "x"), ("y", "y"), ("z", "z"), ("t", "t")] {
+            axis_map.insert(format!("{prefix}-{scope}"), global.to_string());
+        }
+    }
+    axis_map
+}
+
+fn migrate_legacy_axis_string(
+    name: &mut String,
+    axis_map: &std::collections::HashMap<String, String>,
+) {
+    if let Some(global) = axis_map.get(name.as_str()) {
+        *name = global.clone();
+    }
+}
+
+fn migrate_legacy_axis_formula(
+    expr: &str,
+    axis_map: &std::collections::HashMap<String, String>,
+) -> String {
+    let mut out = String::with_capacity(expr.len());
+    let mut rest = expr;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..=open]);
+        rest = &rest[open + 1..];
+        let Some(close) = rest.find('}') else {
+            out.push_str(rest);
+            rest = "";
+            break;
+        };
+        let name = &rest[..close];
+        let trimmed = name.trim();
+        if let Some(global) = axis_map.get(trimmed) {
+            out.push_str(global);
+        } else {
+            out.push_str(name);
+        }
+        out.push('}');
+        rest = &rest[close + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Migrate references to the removed per-scope view-axis traces (`x-<scope>`,
+/// `y-<scope>`, `z-<scope>`, `t-<scope>`) to the corresponding global axes.
+///
+/// Migration is intentionally exact-name based: a user trace that merely
+/// starts with `x-` is not rewritten unless it matches one of the scopes in
+/// the loaded save file. Formula references are rewritten inside `{...}`;
+/// direct math-operation inputs are rewritten as trace references.
+pub fn migrate_legacy_view_axis_references(math_traces: &mut [MathTrace], scope_names: &[String]) {
+    let axis_map = legacy_axis_map(scope_names);
+    if axis_map.is_empty() {
+        return;
+    }
+
+    fn migrate_ref(name: &mut TraceRef, axis_map: &std::collections::HashMap<String, String>) {
+        if let Some(global) = axis_map.get(name.as_str()) {
+            *name = TraceRef(global.clone());
+        }
+    }
+
+    for def in math_traces {
+        match &mut def.kind {
+            MathKind::Add { inputs } => {
+                for (input, _) in inputs {
+                    migrate_ref(input, &axis_map);
+                }
+            }
+            MathKind::Multiply { a, b } | MathKind::Divide { a, b } => {
+                migrate_ref(a, &axis_map);
+                migrate_ref(b, &axis_map);
+            }
+            MathKind::Differentiate { input }
+            | MathKind::Integrate { input, .. }
+            | MathKind::Filter { input, .. }
+            | MathKind::MinMax { input, .. } => migrate_ref(input, &axis_map),
+            MathKind::Formula { expr } => {
+                *expr = migrate_legacy_axis_formula(expr, &axis_map);
+            }
+            MathKind::VectorOp { op } => match op {
+                VectorOp::ElementWise { a, b, .. }
+                | VectorOp::Dot { a, b, .. }
+                | VectorOp::Cross { a, b, .. }
+                | VectorOp::MatMul { a, b, .. } => {
+                    migrate_ref(a, &axis_map);
+                    migrate_ref(b, &axis_map);
+                }
+                VectorOp::ScalarBroadcast { a, s, .. } => {
+                    migrate_ref(a, &axis_map);
+                    migrate_ref(s, &axis_map);
+                }
+                VectorOp::Norm { a, .. }
+                | VectorOp::Transpose { a, .. }
+                | VectorOp::ElementIndex { a, .. } => migrate_ref(a, &axis_map),
+            },
+        }
+    }
+}
+
+/// Migrate saved scope assignments that referenced the removed per-scope axis
+/// traces. This covers time-scope rows, XY pair cells, XYZ spatial/color
+/// cells, and color expressions stored inside XYZ rows.
+pub fn migrate_legacy_scope_axis_references(
+    scopes: &mut [ScopeStateSerde],
+    scope_names: &[String],
+) {
+    let axis_map = legacy_axis_map(scope_names);
+    if axis_map.is_empty() {
+        return;
+    }
+    for scope in scopes {
+        for name in &mut scope.trace_order {
+            migrate_legacy_axis_string(name, &axis_map);
+        }
+        for pair in &mut scope.xy_pairs {
+            if let Some(x) = &mut pair.x {
+                migrate_legacy_axis_string(x, &axis_map);
+            }
+            if let Some(y) = &mut pair.y {
+                migrate_legacy_axis_string(y, &axis_map);
+            }
+        }
+        for series in &mut scope.xyz_series {
+            for axis in [&mut series.x, &mut series.y, &mut series.z] {
+                if let Axis3DSourceSerde::Trace { trace } = axis {
+                    migrate_legacy_axis_string(trace, &axis_map);
+                }
+            }
+            match &mut series.color {
+                Color3DSourceSerde::Trace { trace } => {
+                    migrate_legacy_axis_string(trace, &axis_map);
+                }
+                Color3DSourceSerde::Expression { expression } => {
+                    *expression = migrate_legacy_axis_formula(expression, &axis_map);
+                }
+                Color3DSourceSerde::Fixed
+                | Color3DSourceSerde::Z
+                | Color3DSourceSerde::Time
+                | Color3DSourceSerde::Constant { .. } => {}
+            }
+        }
+    }
+}
+
 /// Helper to apply trace styles to a traces collection.  `apply` receives
 /// `(name, look, offset, display_name)`.
 pub fn apply_trace_styles(
@@ -1369,6 +1494,82 @@ mod tests {
         assert!(!restored.surface_resolution_auto);
         assert_eq!(restored.surface_resolution, 96);
         assert_eq!(restored.camera3d.zoom, 2.5);
+    }
+
+    #[test]
+    fn legacy_scope_axes_migrate_to_global_axes() {
+        let scopes = vec!["Scope 1".to_string(), "XY Plot".to_string()];
+        let mut defs = vec![
+            MathTrace::new(
+                TraceRef("surface".to_string()),
+                MathKind::Formula {
+                    expr: "sin({x-Scope 1}) + cos({ y-Scope 1 }) + {x-input}".to_string(),
+                },
+            ),
+            MathTrace::new(
+                TraceRef("sum".to_string()),
+                MathKind::Add {
+                    inputs: vec![
+                        (TraceRef("t-Scope 1".to_string()), 1.0),
+                        (TraceRef("y-XY Plot".to_string()), 1.0),
+                    ],
+                },
+            ),
+        ];
+
+        migrate_legacy_view_axis_references(&mut defs, &scopes);
+
+        match &defs[0].kind {
+            MathKind::Formula { expr } => {
+                assert_eq!(expr, "sin({x}) + cos({y}) + {x-input}");
+            }
+            other => panic!("unexpected kind: {other:?}"),
+        }
+        match &defs[1].kind {
+            MathKind::Add { inputs } => {
+                assert_eq!(inputs[0].0, TraceRef("t".to_string()));
+                assert_eq!(inputs[1].0, TraceRef("y".to_string()));
+            }
+            other => panic!("unexpected kind: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn legacy_scope_axis_assignments_migrate_to_global_axes() {
+        let scope_names = vec!["Scope 1".to_string()];
+        let mut scopes = AppStateSerde::default().scopes;
+        scopes[0].name = Some("Scope 1".to_string());
+        scopes[0].trace_order = vec!["x-Scope 1".to_string(), "input".to_string()];
+        scopes[0].xy_pairs = vec![XYPairSerde {
+            x: Some("x-Scope 1".to_string()),
+            y: Some("y-Scope 1".to_string()),
+            look: TraceLookSerde::from(&TraceLook::default()),
+        }];
+        let mut series = XyzSeriesSerde::from(&XyzSeriesBinding::default());
+        series.x = Axis3DSourceSerde::Trace {
+            trace: "x-Scope 1".to_string(),
+        };
+        series.color = Color3DSourceSerde::Expression {
+            expression: "{z-Scope 1} + {t-Scope 1}".to_string(),
+        };
+        scopes[0].xyz_series = vec![series];
+
+        migrate_legacy_scope_axis_references(&mut scopes, &scope_names);
+
+        assert_eq!(scopes[0].trace_order[0], "x");
+        assert_eq!(scopes[0].trace_order[1], "input");
+        assert_eq!(scopes[0].xy_pairs[0].x.as_deref(), Some("x"));
+        assert_eq!(scopes[0].xy_pairs[0].y.as_deref(), Some("y"));
+        match &scopes[0].xyz_series[0].x {
+            Axis3DSourceSerde::Trace { trace } => assert_eq!(trace, "x"),
+            other => panic!("unexpected axis source: {other:?}"),
+        }
+        match &scopes[0].xyz_series[0].color {
+            Color3DSourceSerde::Expression { expression } => {
+                assert_eq!(expression, "{z} + {t}");
+            }
+            other => panic!("unexpected color source: {other:?}"),
+        }
     }
 
     #[test]

@@ -32,6 +32,9 @@ pub struct MathGrid2D {
     /// Formula text used for cache validation. Editing a same-named math
     /// trace must never reuse a grid generated from the old expression.
     pub source_expression: String,
+    /// Cheap revision of non-axis inputs and evaluation time used by
+    /// time-dependent grids. Static grids do not rely on this value.
+    pub dependency_revision: u64,
     values: Vec<f64>,
 }
 
@@ -56,6 +59,7 @@ impl MathGrid2D {
             vertical,
             evaluation_time,
             source_expression: String::new(),
+            dependency_revision: 0,
             values,
         })
     }
@@ -154,7 +158,7 @@ fn grid_axis_pair(dep: crate::data::math::AxisDependency) -> Option<(GlobalAxis,
 fn latest_non_axis_time(traces: &TracesCollection, paused: bool) -> Option<f64> {
     traces
         .traces_iter()
-        .filter(|(name, _)| !traces.view_trace_names.contains(*name))
+        .filter(|(name, _)| !traces.axis_trace_names.contains(*name))
         .filter_map(|(_, tr)| {
             let pts = if paused {
                 tr.snap.as_ref().unwrap_or(&tr.live)
@@ -164,6 +168,69 @@ fn latest_non_axis_time(traces: &TracesCollection, paused: bool) -> Option<f64> 
             pts.back().map(|p| p[0])
         })
         .reduce(f64::max)
+}
+
+fn grid_evaluation_time(traces: &TracesCollection, paused: bool) -> f64 {
+    latest_non_axis_time(traces, paused)
+        .or_else(|| {
+            traces
+                .global_axes
+                .get(&GlobalAxis::T)
+                .and_then(|axis| axis.samples.last().copied())
+        })
+        .unwrap_or(0.0)
+}
+
+fn hash_trace_revision(
+    hasher: &mut std::collections::hash_map::DefaultHasher,
+    traces: &TracesCollection,
+    name: &TraceRef,
+    paused: bool,
+) {
+    use std::hash::Hash;
+    name.as_str().hash(hasher);
+    if let Some(group) = traces.vectors.group(name) {
+        for element in &group.elements {
+            hash_trace_revision(hasher, traces, element, paused);
+        }
+        return;
+    }
+    let Some(trace) = traces.get_trace(name) else {
+        u64::MAX.hash(hasher);
+        return;
+    };
+    trace.offset.to_bits().hash(hasher);
+    if paused {
+        if let Some(snap) = &trace.snap {
+            snap.len().hash(hasher);
+            snap.front().map(|p| p[0].to_bits()).hash(hasher);
+            snap.back().map(|p| p[0].to_bits()).hash(hasher);
+        } else {
+            0usize.hash(hasher);
+        }
+    } else {
+        trace.live_seq().hash(hasher);
+        trace.live.len().hash(hasher);
+    }
+}
+
+/// Cheap invalidation key for time-dependent grids. Axis contents are already
+/// compared structurally; this key covers evaluation time plus ordinary trace
+/// inputs without hashing large sample buffers or Cartesian output values.
+fn grid_dependency_revision(def: &MathTrace, traces: &TracesCollection, paused: bool) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    grid_evaluation_time(traces, paused).to_bits().hash(&mut hasher);
+    let mut inputs = def.input_trace_names();
+    inputs.sort();
+    inputs.dedup();
+    for name in inputs {
+        if traces.global_axis_names.values().any(|axis| *axis == name) {
+            continue;
+        }
+        hash_trace_revision(&mut hasher, traces, &name, paused);
+    }
+    hasher.finish()
 }
 
 fn evaluate_grid_uncached(
@@ -180,16 +247,7 @@ fn evaluate_grid_uncached(
     };
     let ast = parse(expr).ok()?;
     let ast = rewrite_axis_references(&ast, &traces.global_axis_names);
-    let evaluation_time = latest_non_axis_time(traces, paused)
-        .or_else(|| {
-            traces
-                .global_axes
-                .get(&GlobalAxis::T)?
-                .samples
-                .last()
-                .copied()
-        })
-        .unwrap_or(0.0);
+    let evaluation_time = grid_evaluation_time(traces, paused);
 
     let width = horizontal.samples.len();
     let height = vertical.samples.len();
@@ -205,10 +263,8 @@ fn evaluate_grid_uncached(
         paused,
     };
 
-    for yi in 0..height {
-        let vv = vertical.samples[yi];
-        for xi in 0..width {
-            let hv = horizontal.samples[xi];
+    for &vv in vertical.samples.iter().take(height) {
+        for &hv in horizontal.samples.iter().take(width) {
             ctx.x = 0.0;
             ctx.y = 0.0;
             ctx.z = 0.0;
@@ -235,6 +291,7 @@ fn evaluate_grid_uncached(
     )
     .map(|mut grid| {
         grid.source_expression = expr.clone();
+        grid.dependency_revision = grid_dependency_revision(def, traces, paused);
         grid
     })
 }
@@ -252,44 +309,56 @@ pub fn refresh_math_grid(
 ) {
     let dep = def.axis_dependency(all_defs, &traces.global_axis_names);
     let Some((horizontal_axis, vertical_axis)) = grid_axis_pair(dep) else {
-        traces.math_grids.remove(&def.name);
+        if traces.math_grids.remove(&def.name).is_some() {
+            traces.math_grid_generation = traces.math_grid_generation.wrapping_add(1);
+        }
         return;
     };
     // z is currently only meaningful as a grid coordinate, not as an unused
     // third independent variable of a two-dimensional height field.
     if dep.z && horizontal_axis != GlobalAxis::Z && vertical_axis != GlobalAxis::Z {
-        traces.math_grids.remove(&def.name);
+        if traces.math_grids.remove(&def.name).is_some() {
+            traces.math_grid_generation = traces.math_grid_generation.wrapping_add(1);
+        }
         return;
     }
     let (Some(hfull), Some(vfull)) = (
         traces.global_axes.get(&horizontal_axis),
         traces.global_axes.get(&vertical_axis),
     ) else {
-        traces.math_grids.remove(&def.name);
+        if traces.math_grids.remove(&def.name).is_some() {
+            traces.math_grid_generation = traces.math_grid_generation.wrapping_add(1);
+        }
         return;
     };
     let horizontal = hfull.resampled(resolution.max(2));
     let vertical = vfull.resampled(resolution.max(2));
-    let has_non_axis_inputs = def.input_trace_names().iter().any(|name| {
-        !traces
-            .global_axis_names
-            .values()
-            .any(|axis_name| axis_name == name)
-    });
-    let cacheable = !dep.t && !dep.streaming_data && !dep.time_variable && !has_non_axis_inputs;
+    // `dep` is transitive across nested math definitions, so a purely
+    // axis-dependent chain remains cacheable even though its direct input is
+    // another math trace rather than the axis pseudo-trace itself.
+    let cacheable = !dep.t && !dep.streaming_data && !dep.time_variable;
 
     let old = traces.math_grids.remove(&def.name);
+    let reusable = |old_grid: &MathGrid2D| {
+        old_grid.horizontal_axis == horizontal_axis
+            && old_grid.vertical_axis == vertical_axis
+            && old_grid.horizontal == horizontal
+            && old_grid.vertical == vertical
+            && matches!(&def.kind, MathKind::Formula { expr } if *expr == old_grid.source_expression)
+    };
     if cacheable {
         if let Some(old_grid) = old {
-            if old_grid.horizontal_axis == horizontal_axis
-                && old_grid.vertical_axis == vertical_axis
-                && old_grid.horizontal == horizontal
-                && old_grid.vertical == vertical
-                && matches!(&def.kind, MathKind::Formula { expr } if *expr == old_grid.source_expression)
-            {
+            if reusable(&old_grid) {
                 traces.math_grids.insert(def.name.clone(), old_grid);
                 return;
             }
+        }
+    } else if let Some(old_grid) = old {
+        if reusable(&old_grid)
+            && old_grid.dependency_revision == grid_dependency_revision(def, traces, paused)
+        {
+            traces.math_grids.insert(def.name.clone(), old_grid);
+            return;
         }
     }
 
@@ -304,6 +373,10 @@ pub fn refresh_math_grid(
     ) {
         traces.math_grids.insert(def.name.clone(), grid);
     }
+    // Reaching this point means the old cache entry was not reusable. Bump the
+    // generation even when evaluation fails, because a previously available
+    // grid may have become invalid and consumers must drop it from the scene.
+    traces.math_grid_generation = traces.math_grid_generation.wrapping_add(1);
 }
 
 #[cfg(test)]
@@ -339,6 +412,67 @@ mod tests {
         assert!(!grid.continuous_horizontal(boundary));
     }
     #[test]
+    fn static_grid_reuse_does_not_bump_cache_generation() {
+        use crate::data::math::{MathKind, MathTrace};
+
+        let mut traces = TracesCollection::default();
+        traces
+            .global_axes
+            .insert(GlobalAxis::X, Axis1D::from_ranges([(0.0, 1.0)], 5));
+        traces
+            .global_axes
+            .insert(GlobalAxis::Y, Axis1D::from_ranges([(10.0, 11.0)], 5));
+        traces
+            .global_axis_names
+            .insert(GlobalAxis::X, TraceRef("x".into()));
+        traces
+            .global_axis_names
+            .insert(GlobalAxis::Y, TraceRef("y".into()));
+        let def = MathTrace::new(
+            TraceRef("field".into()),
+            MathKind::Formula { expr: "x*y".into() },
+        );
+        let generation0 = traces.math_grid_generation;
+        refresh_math_grid(&def, std::slice::from_ref(&def), &mut traces, false, 5);
+        let generation1 = traces.math_grid_generation;
+        assert!(generation1 > generation0);
+        refresh_math_grid(&def, std::slice::from_ref(&def), &mut traces, false, 5);
+        assert_eq!(traces.math_grid_generation, generation1);
+    }
+
+    #[test]
+    fn time_dependent_grid_reuses_cache_when_inputs_are_unchanged() {
+        use crate::data::math::{MathKind, MathTrace};
+
+        let mut traces = TracesCollection::default();
+        traces
+            .global_axes
+            .insert(GlobalAxis::X, Axis1D::from_ranges([(0.0, 1.0)], 5));
+        traces
+            .global_axes
+            .insert(GlobalAxis::T, Axis1D::from_ranges([(0.0, 1.0)], 5));
+        traces
+            .global_axis_names
+            .insert(GlobalAxis::X, TraceRef("x".into()));
+        traces
+            .global_axis_names
+            .insert(GlobalAxis::T, TraceRef("t".into()));
+        let def = MathTrace::new(
+            TraceRef("rolling".into()),
+            MathKind::Formula { expr: "x*t".into() },
+        );
+        refresh_math_grid(&def, std::slice::from_ref(&def), &mut traces, false, 5);
+        let generation = traces.math_grid_generation;
+        refresh_math_grid(&def, std::slice::from_ref(&def), &mut traces, false, 5);
+        assert_eq!(traces.math_grid_generation, generation);
+
+        let input = TraceRef("input".into());
+        traces.get_trace_or_new(&input).live_push([2.0, 1.0]);
+        refresh_math_grid(&def, std::slice::from_ref(&def), &mut traces, false, 5);
+        assert!(traces.math_grid_generation > generation);
+    }
+
+    #[test]
     fn refresh_evaluates_spatial_formula_on_cartesian_grid() {
         use crate::data::math::{MathKind, MathTrace};
 
@@ -359,7 +493,7 @@ mod tests {
             TraceRef("field".into()),
             MathKind::Formula { expr: "x*y".into() },
         );
-        refresh_math_grid(&def, &[def.clone()], &mut traces, false, 5);
+        refresh_math_grid(&def, std::slice::from_ref(&def), &mut traces, false, 5);
         let grid = traces.math_grids.get(&TraceRef("field".into())).unwrap();
         assert_eq!(grid.width(), 5);
         assert_eq!(grid.height(), 5);
@@ -389,7 +523,7 @@ mod tests {
                 expr: "{axis-x}+{axis-y}".into(),
             },
         );
-        refresh_math_grid(&def, &[def.clone()], &mut traces, false, 5);
+        refresh_math_grid(&def, std::slice::from_ref(&def), &mut traces, false, 5);
         let grid = traces.math_grids.get(&TraceRef("field".into())).unwrap();
         assert!((grid.value(0, 0) - 5.0).abs() < 1e-12);
         assert!((grid.value(4, 4) - 9.0).abs() < 1e-12);

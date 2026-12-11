@@ -137,12 +137,15 @@ pub struct TracesCollection {
     /// Declared vector/matrix trace groups. Elements are ordinary traces
     /// named `base[i]` / `base[r,c]`; see [`crate::data::vector`].
     pub vectors: crate::data::vector::VectorRegistry,
-    /// Names of the `x-<scope>` / `y-<scope>` view-axis traces currently
-    /// maintained by scope panels.  These buffers are regenerated wholesale
-    /// every frame (not appended), so consumers that assume tail-append
-    /// semantics — e.g. the math panel's incremental evaluation — must treat
-    /// them as volatile inputs.
-    pub view_trace_names: HashSet<TraceRef>,
+    /// Names of the generated global-axis traces currently maintained by
+    /// scope panels. These buffers can be replaced wholesale when view ranges
+    /// change, so incremental consumers use `axis_generation` to detect when
+    /// a full rebuild is required.
+    pub axis_trace_names: HashSet<TraceRef>,
+    /// Monotonic generation of the generated global-axis contents and naming.
+    /// Incremental math consumers use this to distinguish a wholesale axis
+    /// replacement from an unchanged stable axis.
+    pub axis_generation: u64,
     /// Structured multi-interval representation of the currently published
     /// global axes. The pseudo-traces expose the same samples as ordinary
     /// `[v, v]` buffers; this metadata preserves interval holes for math
@@ -152,6 +155,10 @@ pub struct TracesCollection {
     /// `x`/`y`/`z`/`t`, but may be the `axis-*` fallback when a user trace
     /// already occupies the preferred short name.
     pub global_axis_names: HashMap<GlobalAxis, TraceRef>,
+    /// Monotonic generation of the shared multidimensional math-grid cache.
+    /// Scene constructors use this cheap revision instead of hashing large
+    /// Cartesian value arrays every repaint.
+    pub math_grid_generation: u64,
     /// Shared multidimensional scalar-field results keyed by math trace name.
     /// These are computed once by the math panel and consumed by every XYZ
     /// scope that assigns the corresponding math trace.
@@ -176,9 +183,11 @@ impl Default for TracesCollection {
             pending_styles: HashMap::new(),
             pending_display_names: HashMap::new(),
             vectors: crate::data::vector::VectorRegistry::default(),
-            view_trace_names: HashSet::new(),
+            axis_trace_names: HashSet::new(),
+            axis_generation: 0,
             global_axes: HashMap::new(),
             global_axis_names: HashMap::new(),
+            math_grid_generation: 0,
             math_grids: HashMap::new(),
             math_grid_resolution: crate::data::math_grid::AUTO_GRID_AXIS_SAMPLES,
         }
@@ -588,7 +597,7 @@ impl TracesCollection {
         for (name, trace) in self.traces.iter_mut() {
             // Generated axis pseudo-traces are view state, not acquired data;
             // snapshotting them would only duplicate buffers every pause.
-            if !self.view_trace_names.contains(name) {
+            if !self.axis_trace_names.contains(name) {
                 trace.take_snapshot();
             }
         }
@@ -615,7 +624,7 @@ impl TracesCollection {
             // Clear user/streamed data only. Global axis pseudo-traces are
             // regenerated from scope view state and do not represent data to
             // discard.
-            if !self.view_trace_names.contains(name) {
+            if !self.axis_trace_names.contains(name) {
                 trace.clear_all();
             }
         }
@@ -623,8 +632,12 @@ impl TracesCollection {
 
     pub fn remove_trace(&mut self, name: &TraceRef) {
         self.traces.remove(name);
-        self.view_trace_names.remove(name);
-        self.math_grids.remove(name);
+        if self.axis_trace_names.remove(name) {
+            self.axis_generation = self.axis_generation.wrapping_add(1);
+        }
+        if self.math_grids.remove(name).is_some() {
+            self.math_grid_generation = self.math_grid_generation.wrapping_add(1);
+        }
     }
 
     pub fn get_trace_or_new(&mut self, name: &TraceRef) -> &mut TraceData {

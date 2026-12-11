@@ -363,6 +363,33 @@ pub fn xyz_series_label(binding: &XyzSeriesBinding) -> String {
     }
 }
 
+fn source_global_axis(
+    src: &Axis3DSource,
+    traces: &TracesCollection,
+) -> Option<crate::data::axis1d::GlobalAxis> {
+    use crate::data::axis1d::GlobalAxis;
+    match src {
+        Axis3DSource::Trace(name) => traces
+            .global_axis_names
+            .iter()
+            .find_map(|(axis, axis_name)| (axis_name == name).then_some(*axis)),
+        Axis3DSource::Time if traces.global_axes.contains_key(&GlobalAxis::T) => {
+            Some(GlobalAxis::T)
+        }
+        _ => None,
+    }
+}
+
+fn global_axis_ordinal(axis: crate::data::axis1d::GlobalAxis) -> usize {
+    use crate::data::axis1d::GlobalAxis;
+    match axis {
+        GlobalAxis::X => 0,
+        GlobalAxis::Y => 1,
+        GlobalAxis::Z => 2,
+        GlobalAxis::T => 3,
+    }
+}
+
 /// Build one streamed XYZ line. Returns `None` when no finite points exist.
 pub fn build_line_instance(
     binding: &XyzSeriesBinding,
@@ -398,7 +425,7 @@ pub fn build_line_instance(
     }
 
     let indices = decimated_indices(master.len(), binding.max_render_points);
-    let mut positions = Vec::with_capacity(indices.len());
+    let mut positions: Vec<[f64; 3]> = Vec::with_capacity(indices.len());
     let expression_ast = match &binding.color {
         Color3DSource::Expression(expr) => parse(expr).ok(),
         _ => None,
@@ -409,6 +436,13 @@ pub fn build_line_instance(
     } else {
         Vec::new()
     };
+
+    let gap_axes = [
+        source_global_axis(&binding.x, traces),
+        source_global_axis(&binding.y, traces),
+        source_global_axis(&binding.z, traces),
+    ];
+    let mut previous_axis_intervals = [None::<usize>; 4];
 
     for out_index in indices {
         let t = master.get(out_index)?[0];
@@ -449,6 +483,48 @@ pub fn build_line_instance(
             continue;
         }
 
+        let mut current_axis_intervals = [None::<usize>; 4];
+        for (axis_idx, coordinate) in [x, y, z].into_iter().enumerate() {
+            let Some(axis) = gap_axes[axis_idx] else {
+                continue;
+            };
+            let Some(axis1d) = traces.global_axes.get(&axis) else {
+                continue;
+            };
+            if let Some(sample_idx) = axis1d.sample_index_of_value(coordinate) {
+                current_axis_intervals[global_axis_ordinal(axis)] =
+                    axis1d.interval_of_sample(sample_idx);
+            }
+        }
+        let crosses_axis_gap = current_axis_intervals
+            .iter()
+            .zip(previous_axis_intervals.iter())
+            .any(|(current, previous)| {
+                current.is_some() && previous.is_some() && current != previous
+            });
+        if crosses_axis_gap
+            && positions
+                .last()
+                .is_some_and(|p| p.iter().all(|v| v.is_finite()))
+        {
+            // Insert an explicit non-finite sentinel. The CPU renderer already
+            // treats non-finite vertices as polyline breaks; without this the
+            // endpoints of disjoint global-axis intervals would be connected
+            // across the intentionally unsampled hole.
+            positions.push([f64::NAN, f64::NAN, f64::NAN]);
+            if has_scalar_color {
+                color_values.push(f64::NAN);
+            }
+        }
+        for (previous, current) in previous_axis_intervals
+            .iter_mut()
+            .zip(current_axis_intervals.iter())
+        {
+            if current.is_some() {
+                *previous = *current;
+            }
+        }
+
         positions.push([x, y, z]);
         if has_scalar_color {
             color_values.push(c);
@@ -479,12 +555,6 @@ fn axis_source_matches_global(
         Axis3DSource::Time => axis == GlobalAxis::T,
         _ => false,
     }
-}
-
-fn axis_gap_vertex(axis: &crate::data::axis1d::Axis1D, idx: usize) -> bool {
-    let gap_before = idx > 0 && !axis.same_interval(idx - 1, idx);
-    let gap_after = idx + 1 < axis.samples.len() && !axis.same_interval(idx, idx + 1);
-    gap_before || gap_after
 }
 
 fn sample_trace_value(
@@ -654,9 +724,7 @@ impl AxisGridValues {
                 v.get(idx).copied().unwrap_or(f64::NAN)
             }
             Self::Scalar(v) => *v,
-            Self::Index => {
-                (if horizontal { col } else { row }) as f64
-            }
+            Self::Index => (if horizontal { col } else { row }) as f64,
             Self::Invalid => f64::NAN,
         }
     }
@@ -679,10 +747,11 @@ fn prepare_axis_grid_values(
             if let Some(group) = traces.vectors.group(name) {
                 let values = group_values_at(group, traces, time, paused);
                 match group.shape {
-                    crate::data::vector::VectorShape::Matrix {
-                        rows: gr,
-                        cols: gc,
-                    } if gr == rows && gc == cols => AxisGridValues::Matrix(values),
+                    crate::data::vector::VectorShape::Matrix { rows: gr, cols: gc }
+                        if gr == rows && gc == cols =>
+                    {
+                        AxisGridValues::Matrix(values)
+                    }
                     crate::data::vector::VectorShape::Vector(n)
                         if n == if horizontal { cols } else { rows } =>
                     {
@@ -919,9 +988,7 @@ pub fn build_vector_time_surface(
                 } else {
                     positions.push([f64::NAN, f64::NAN, f64::NAN]);
                 }
-                color_values.push(group_surface_color(
-                    binding, x, y, z, time, traces, paused,
-                ));
+                color_values.push(group_surface_color(binding, x, y, z, time, traces, paused));
             }
         }
         if finite_count == 0 {
@@ -969,9 +1036,9 @@ pub fn build_math_grid_surface(
     if rows < 2 || cols < 2 {
         return None;
     }
-    let mut positions = Vec::with_capacity(rows * cols);
     let scalar_color = !matches!(binding.color, Color3DSource::Fixed);
-    let mut color_values = if scalar_color {
+    let mut sample_positions = Vec::with_capacity(rows * cols);
+    let mut sample_color_values = if scalar_color {
         Vec::with_capacity(rows * cols)
     } else {
         Vec::new()
@@ -983,16 +1050,14 @@ pub fn build_math_grid_surface(
             let hv = grid.horizontal.samples[xi];
             let vv = grid.vertical.samples[yi];
             let z = grid.value(xi, yi);
-            let discontinuous =
-                axis_gap_vertex(&grid.horizontal, xi) || axis_gap_vertex(&grid.vertical, yi);
-            let valid = z.is_finite() && !discontinuous;
+            let valid = z.is_finite();
             let pos = if valid {
                 finite_count += 1;
                 [hv, vv, z]
             } else {
                 [f64::NAN, f64::NAN, f64::NAN]
             };
-            positions.push(pos);
+            sample_positions.push(pos);
 
             if scalar_color {
                 let time = match (grid.horizontal_axis, grid.vertical_axis) {
@@ -1032,7 +1097,7 @@ pub fn build_math_grid_surface(
                         eval_spatial(&ast, &mut ctx)
                     }),
                 };
-                color_values.push(c);
+                sample_color_values.push(c);
             }
         }
     }
@@ -1040,10 +1105,69 @@ pub fn build_math_grid_surface(
     if finite_count == 0 {
         return None;
     }
+
+    // Insert explicit non-finite separator rows/columns between disjoint axis
+    // intervals. Unlike invalidating boundary samples, this preserves every
+    // real grid vertex while still giving the mesher a hole it cannot stitch
+    // across. The rectangular surface representation therefore remains
+    // topology-only: sentinel rows/columns simply have no valid triangles.
+    let horizontal_break_after: Vec<bool> = (0..cols.saturating_sub(1))
+        .map(|xi| !grid.horizontal.same_interval(xi, xi + 1))
+        .collect();
+    let vertical_break_after: Vec<bool> = (0..rows.saturating_sub(1))
+        .map(|yi| !grid.vertical.same_interval(yi, yi + 1))
+        .collect();
+    let horizontal_breaks = horizontal_break_after.iter().filter(|b| **b).count();
+    let vertical_breaks = vertical_break_after.iter().filter(|b| **b).count();
+
+    let (out_rows, out_cols, positions, color_values) =
+        if horizontal_breaks == 0 && vertical_breaks == 0 {
+            (rows, cols, sample_positions, sample_color_values)
+        } else {
+            let out_cols = cols + horizontal_breaks;
+            let out_rows = rows + vertical_breaks;
+            let mut x_offsets = vec![0usize; cols];
+            let mut offset = 0usize;
+            for xi in 0..cols {
+                x_offsets[xi] = offset;
+                if xi < horizontal_break_after.len() && horizontal_break_after[xi] {
+                    offset += 1;
+                }
+            }
+            let mut y_offsets = vec![0usize; rows];
+            offset = 0;
+            for yi in 0..rows {
+                y_offsets[yi] = offset;
+                if yi < vertical_break_after.len() && vertical_break_after[yi] {
+                    offset += 1;
+                }
+            }
+
+            let mut positions = vec![[f64::NAN, f64::NAN, f64::NAN]; out_rows * out_cols];
+            let mut color_values = if scalar_color {
+                vec![f64::NAN; out_rows * out_cols]
+            } else {
+                Vec::new()
+            };
+            for (yi, y_offset) in y_offsets.iter().copied().enumerate() {
+                let out_y = yi + y_offset;
+                for (xi, x_offset) in x_offsets.iter().copied().enumerate() {
+                    let out_x = xi + x_offset;
+                    let src = yi * cols + xi;
+                    let dst = out_y * out_cols + out_x;
+                    positions[dst] = sample_positions[src];
+                    if scalar_color {
+                        color_values[dst] = sample_color_values[src];
+                    }
+                }
+            }
+            (out_rows, out_cols, positions, color_values)
+        };
+
     Some(SurfaceInstance3D {
         label: xyz_series_label(binding),
-        rows,
-        cols,
+        rows: out_rows,
+        cols: out_cols,
         geometry: SurfaceGeometry3D::Mesh,
         positions,
         color_values,
@@ -1401,6 +1525,89 @@ mod tests {
     }
 
     #[test]
+    fn math_grid_surface_inserts_separator_columns_without_dropping_edge_samples() {
+        use crate::data::axis1d::{Axis1D, GlobalAxis};
+        let mut traces = TracesCollection::default();
+        let horizontal = Axis1D::from_ranges([(0.0, 4.0), (14.0, 18.0)], 10);
+        let vertical = Axis1D::from_ranges([(0.0, 2.0)], 4);
+        assert_eq!(horizontal.interval_count(), 2);
+        let mut values = Vec::new();
+        for &y in &vertical.samples {
+            for &x in &horizontal.samples {
+                values.push(x + y);
+            }
+        }
+        let grid = crate::data::math_grid::MathGrid2D::new(
+            GlobalAxis::X,
+            GlobalAxis::Y,
+            horizontal.clone(),
+            vertical.clone(),
+            0.0,
+            values,
+        )
+        .unwrap();
+        traces.math_grids.insert(TraceRef::new("field"), grid);
+        traces
+            .global_axis_names
+            .insert(GlobalAxis::X, TraceRef::new("x"));
+        traces
+            .global_axis_names
+            .insert(GlobalAxis::Y, TraceRef::new("y"));
+
+        let binding = XyzSeriesBinding {
+            x: Axis3DSource::Trace(TraceRef::new("x")),
+            y: Axis3DSource::Trace(TraceRef::new("y")),
+            z: Axis3DSource::Trace(TraceRef::new("field")),
+            color: Color3DSource::Z,
+            ..Default::default()
+        };
+        let surface = build_math_grid_surface(&binding, &traces, false).unwrap();
+        assert_eq!(surface.rows, vertical.samples.len());
+        assert_eq!(surface.cols, horizontal.samples.len() + 1);
+        assert_eq!(
+            surface
+                .positions
+                .iter()
+                .filter(|p| !p.iter().all(|v| v.is_finite()))
+                .count(),
+            vertical.samples.len(),
+            "only the inserted separator column should be non-finite"
+        );
+        assert!(surface.positions.iter().any(|p| p[0] == 4.0));
+        assert!(surface.positions.iter().any(|p| p[0] == 14.0));
+    }
+
+    #[test]
+    fn line_builder_splits_disjoint_global_axis_intervals() {
+        use crate::data::axis1d::{Axis1D, GlobalAxis};
+        let mut traces = TracesCollection::default();
+        let axis = Axis1D::from_ranges([(0.0, 4.0), (14.0, 18.0)], 20);
+        assert_eq!(axis.interval_count(), 2);
+        let points = axis.identity_points();
+        add_trace(&mut traces, "x", &points);
+        traces.global_axes.insert(GlobalAxis::X, axis.clone());
+        traces
+            .global_axis_names
+            .insert(GlobalAxis::X, TraceRef::new("x"));
+
+        let binding = XyzSeriesBinding {
+            x: Axis3DSource::Trace(TraceRef::new("x")),
+            y: Axis3DSource::Constant(0.0),
+            z: Axis3DSource::Constant(0.0),
+            max_render_points: 10_000,
+            ..Default::default()
+        };
+        let line = build_line_instance(&binding, &traces, false).unwrap();
+        let gap_vertices = line
+            .positions
+            .iter()
+            .filter(|p| !p.iter().all(|v| v.is_finite()))
+            .count();
+        assert_eq!(gap_vertices, 1);
+        assert_eq!(line.positions.len(), axis.samples.len() + 1);
+    }
+
+    #[test]
     fn line_builder_stride_decimates_and_preserves_endpoints() {
         let mut traces = TracesCollection::default();
         let pts: Vec<[f64; 2]> = (0..1000).map(|i| [i as f64 * 0.001, i as f64]).collect();
@@ -1420,8 +1627,6 @@ mod tests {
         assert_eq!(line.positions.last().unwrap()[0], 999.0);
         assert_eq!(line.color_values.len(), line.positions.len());
     }
-
-
 
     #[test]
     fn build_scene_handles_fifty_1khz_series_after_ten_chunks() {
@@ -1506,10 +1711,6 @@ mod tests {
         assert_eq!(line.color_values[1], base + 0.002);
     }
 
-
-
-
-
     #[test]
     fn xyz_vector_groups_form_current_time_polyline() {
         let mut traces = TracesCollection::default();
@@ -1519,9 +1720,21 @@ mod tests {
                 .declare(base, crate::data::vector::VectorShape::Vector(3));
         }
         for i in 0..3 {
-            add_trace(&mut traces, &format!("xv[{i}]"), &[[0.0, i as f64], [1.0, i as f64 + 1.0]]);
-            add_trace(&mut traces, &format!("yv[{i}]"), &[[0.0, 0.0], [1.0, i as f64]]);
-            add_trace(&mut traces, &format!("zv[{i}]"), &[[0.0, 0.0], [1.0, 2.0 * i as f64]]);
+            add_trace(
+                &mut traces,
+                &format!("xv[{i}]"),
+                &[[0.0, i as f64], [1.0, i as f64 + 1.0]],
+            );
+            add_trace(
+                &mut traces,
+                &format!("yv[{i}]"),
+                &[[0.0, 0.0], [1.0, i as f64]],
+            );
+            add_trace(
+                &mut traces,
+                &format!("zv[{i}]"),
+                &[[0.0, 0.0], [1.0, 2.0 * i as f64]],
+            );
         }
         let binding = XyzSeriesBinding {
             x: Axis3DSource::Trace(TraceRef::new("xv")),
@@ -1539,11 +1752,16 @@ mod tests {
     #[test]
     fn matrix_z_group_with_empty_xy_becomes_indexed_heightfield() {
         let mut traces = TracesCollection::default();
-        traces
-            .vectors
-            .declare("hm", crate::data::vector::VectorShape::Matrix { rows: 2, cols: 2 });
+        traces.vectors.declare(
+            "hm",
+            crate::data::vector::VectorShape::Matrix { rows: 2, cols: 2 },
+        );
         for (r, c, v) in [(0, 0, 1.0), (0, 1, 2.0), (1, 0, 3.0), (1, 1, 4.0)] {
-            add_trace(&mut traces, &format!("hm[{r},{c}]"), &[[0.0, v], [1.0, v + 10.0]]);
+            add_trace(
+                &mut traces,
+                &format!("hm[{r},{c}]"),
+                &[[0.0, v], [1.0, v + 10.0]],
+            );
         }
         let binding = XyzSeriesBinding {
             z: Axis3DSource::Trace(TraceRef::new("hm")),
@@ -1615,5 +1833,4 @@ mod tests {
         assert_eq!(surface.positions[0][2], 0.0);
         assert_eq!(surface.positions[2][2], 1.0);
     }
-
 }

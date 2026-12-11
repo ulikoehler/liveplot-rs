@@ -474,6 +474,10 @@ pub struct MathTrace {
     /// persisted.
     #[serde(skip)]
     pub compute_error: Option<String>,
+    /// Global-axis generation at which this definition last performed a full
+    /// rebuild. Runtime-only incremental evaluation state; not persisted.
+    #[serde(skip)]
+    pub last_axis_generation: Option<u64>,
 }
 
 /// Compute a math trace from the provided `sources`.
@@ -497,6 +501,7 @@ impl MathTrace {
             t_origin: None,
             hist_state: crate::data::expr::HistState::default(),
             compute_error: None,
+            last_axis_generation: None,
         }
     }
 

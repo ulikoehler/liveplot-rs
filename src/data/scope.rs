@@ -351,18 +351,6 @@ pub struct ScopeData {
     /// instead of the primary (first) scope.  Managed by
     /// `LiveplotPanel::set_default_scope`; at most one scope should have it set.
     pub is_default_target: bool,
-    /// Emit an `x-<scope>` trace holding the current x-axis view bounds as
-    /// identity samples each frame (XY and XYZ scopes).
-    pub view_x_trace: bool,
-    /// Emit a `y-<scope>` trace holding the current y-axis view bounds as
-    /// identity samples each frame (XY and XYZ scopes).
-    pub view_y_trace: bool,
-    /// Emit a `z-<scope>` trace holding the current z-axis view bounds as
-    /// identity samples each frame (XYZ scopes).
-    pub view_z_trace: bool,
-    /// Emit a `t-<scope>` trace holding the current data-time window as
-    /// identity samples each frame. Math traces can use it as a time axis.
-    pub view_time_trace: bool,
     /// Set to `true` when a trace/datafield is dropped on this scope's plot
     /// area so the parent can promote it to the default target for future
     /// traces (`LiveplotPanel::sync_default_scope_target`).
@@ -428,10 +416,6 @@ impl Default for ScopeData {
             #[cfg(feature = "volcano")]
             volcano_dropped_frames: 0,
             is_default_target: false,
-            view_x_trace: false,
-            view_y_trace: false,
-            view_z_trace: false,
-            view_time_trace: false,
             wants_default_target: false,
             cached_y_fit_key: None,
             cached_x_fit_key: None,
@@ -1024,8 +1008,7 @@ impl ScopeData {
         if let Some((_, scene)) = &self.scene3d_cache {
             return (scene.bounds, scene.color_bounds);
         }
-        let scene =
-            crate::data::scene3d::build_scene(&self.xyz_series, traces, self.paused);
+        let scene = crate::data::scene3d::build_scene(&self.xyz_series, traces, self.paused);
         (scene.bounds, scene.color_bounds)
     }
 

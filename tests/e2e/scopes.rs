@@ -1,6 +1,6 @@
 //! CAT-SCP / CAT-XY — multi-scope management and XY plotting.
 
-use liveplot::data::scope::{ScopeData, ScopeType};
+use liveplot::data::scope::ScopeType;
 use liveplot::TraceRef;
 
 use crate::harness::*;
@@ -97,25 +97,6 @@ fn xy_view_traces_track_axis_bounds() {
     assert!(!traces.contains_key(&TraceRef("x".into())));
     assert!(!traces.contains_key(&TraceRef("y".into())));
     assert!(traces.contains_key(&TraceRef("t".into())));
-}
-
-#[test]
-fn view_trace_flags_roundtrip_serde() {
-    use liveplot::persistence::ScopeStateSerde;
-
-    let mut bed = make_test_bed();
-    {
-        let s = scope_mut(&mut bed, 0);
-        s.scope_type = ScopeType::XYScope;
-        s.view_x_trace = true;
-        s.view_y_trace = true;
-    }
-    let state = ScopeStateSerde::from(scope(&bed, 0));
-    assert!(state.view_x_trace && state.view_y_trace);
-
-    let mut restored = ScopeData::default();
-    state.apply_to(&mut restored);
-    assert!(restored.view_x_trace && restored.view_y_trace);
 }
 
 #[test]
@@ -248,6 +229,20 @@ fn time_view_trace_tracks_data_time_window() {
 }
 
 #[test]
+fn global_axis_generation_is_stable_when_axes_are_unchanged() {
+    let mut bed = make_test_bed();
+    bed.harness.step();
+    bed.harness.step();
+    let generation = bed.harness.state().traces_data.axis_generation;
+    bed.harness.step();
+    assert_eq!(bed.harness.state().traces_data.axis_generation, generation);
+
+    scope_mut(&mut bed, 0).x_axis.bounds = (2.0, 8.0);
+    bed.harness.step();
+    assert!(bed.harness.state().traces_data.axis_generation > generation);
+}
+
+#[test]
 fn global_axis_ranges_merge_only_small_gaps() {
     let mut bed = make_test_bed();
     bed.harness.state_mut().liveplot_panel.add_scope();
@@ -301,25 +296,6 @@ fn global_axis_preferred_name_collision_uses_fallback() {
         .get_points(&TraceRef("x".into()), false)
         .expect("user x trace should remain");
     assert!(user_points.iter().all(|p| p[1] == 5.0));
-}
-
-#[test]
-fn xyz_and_time_view_flags_roundtrip_serde() {
-    use liveplot::persistence::ScopeStateSerde;
-
-    let mut bed = make_test_bed();
-    {
-        let s = scope_mut(&mut bed, 0);
-        s.scope_type = ScopeType::XYZScope;
-        s.view_z_trace = true;
-        s.view_time_trace = true;
-    }
-    let state = ScopeStateSerde::from(scope(&bed, 0));
-    assert!(state.view_z_trace && state.view_time_trace);
-
-    let mut restored = ScopeData::default();
-    state.apply_to(&mut restored);
-    assert!(restored.view_z_trace && restored.view_time_trace);
 }
 
 #[test]

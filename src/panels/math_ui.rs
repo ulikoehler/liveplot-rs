@@ -7,9 +7,9 @@ use egui::{Color32, Ui};
 use std::collections::HashMap;
 
 use crate::data::trace_look::TraceLook;
+use crate::icons::{ICON_ADD, ICON_DELETE_SWEEP, ICON_RECYCLING};
 use crate::panels::panel_trait::{Panel, PanelState};
 use crate::panels::trace_look_ui::render_trace_look_editor;
-use crate::icons::{ICON_ADD, ICON_DELETE_SWEEP, ICON_RECYCLING};
 
 #[derive(Debug, Clone)]
 pub struct MathPanel {
@@ -224,14 +224,14 @@ impl Panel for MathPanel {
             }
         }
 
-        // View-axis traces (`x-<scope>` / `y-<scope>`) are regenerated
-        // wholesale every frame rather than appended, so defs consuming them
-        // must recompute fully: the incremental `after` cutoff would skip
-        // their shifted timestamps and leave stale output.  Volatility
-        // cascades — a def whose inputs include another def's volatile
-        // output is itself volatile.
-        let mut volatile: std::collections::HashSet<TraceRef> =
-            data.traces.view_trace_names.clone();
+        // Generated axes are sometimes replaced wholesale when their ranges
+        // or interval layout change. Only that actual replacement requires a
+        // full rebuild: while the axis generation is unchanged the samples are
+        // stable and ordinary incremental math evaluation remains valid.
+        // Volatility cascades — a def whose inputs include another def's
+        // rebuilt output is itself rebuilt.
+        let axis_generation = data.traces.axis_generation;
+        let mut volatile: std::collections::HashSet<TraceRef> = std::collections::HashSet::new();
         let math_defs_snapshot = self.math_traces.clone();
         for def in self.math_traces.iter_mut() {
             // Formulas with two independent global-axis dependencies are
@@ -250,17 +250,30 @@ impl Panel for MathPanel {
             {
                 // The Cartesian field is the meaningful representation. Do
                 // not also evaluate a misleading pointwise 1-D union output.
-                data.traces.clear_trace(&def.name);
+                // Avoid clearing an already-empty backing trace: `clear_all`
+                // bumps its data generation and would needlessly invalidate
+                // XYZ scene caches on every frame.
+                if data.traces.get_trace(&def.name).is_some_and(|tr| {
+                    !tr.live.is_empty() || tr.snap.is_some()
+                }) {
+                    data.traces.clear_trace(&def.name);
+                }
                 continue;
             }
-            let volatile_in = def.input_trace_names().iter().any(|n| {
-                volatile.contains(n)
-                    || data
-                        .traces
-                        .vectors
-                        .group(n)
-                        .is_some_and(|g| g.elements.iter().any(|e| volatile.contains(e)))
-            });
+            let inputs = def.input_trace_names();
+            let uses_axis_input = inputs
+                .iter()
+                .any(|n| data.traces.axis_trace_names.contains(n));
+            let axis_rebuilt = uses_axis_input && def.last_axis_generation != Some(axis_generation);
+            let volatile_in = axis_rebuilt
+                || inputs.iter().any(|n| {
+                    volatile.contains(n)
+                        || data
+                            .traces
+                            .vectors
+                            .group(n)
+                            .is_some_and(|g| g.elements.iter().any(|e| volatile.contains(e)))
+                });
             if volatile_in {
                 // Drop this def's previous outputs from the source map so
                 // `compute_outputs` sees empty tails and rebuilds the whole
@@ -280,6 +293,9 @@ impl Panel for MathPanel {
             }
             if volatile_in {
                 volatile.extend(produced);
+            }
+            if uses_axis_input {
+                def.last_axis_generation = Some(axis_generation);
             }
             // Group-output defs (vector ops, vector/matrix formulas)
             // declare their element group so the results group in the
@@ -305,7 +321,7 @@ impl Panel for MathPanel {
                 // the correct snapshot source.
                 let d = tr.snap.as_ref().or_else(|| {
                     data.traces
-                        .view_trace_names
+                        .axis_trace_names
                         .contains(name)
                         .then_some(&tr.live)
                 });
@@ -319,6 +335,14 @@ impl Panel for MathPanel {
         }
 
         for def in self.math_traces.iter_mut() {
+            if data.traces.math_grids.contains_key(&def.name)
+                && matches!(def.kind, MathKind::Formula { .. })
+            {
+                if let Some(tr) = data.traces.get_trace_mut(&def.name) {
+                    tr.snap = None;
+                }
+                continue;
+            }
             let outs = def.compute_outputs(&self.snap_sources, &data.traces.vectors);
             let formula = def.math_formula_string();
             for (name, out) in outs {
@@ -560,11 +584,7 @@ impl Panel for MathPanel {
                 let same_as_editing = self.editing.as_deref() == Some(self.builder.name.as_str());
                 let exists_in_math = self.math_traces.iter().any(|d| d.name == self.builder.name);
                 let exists_in_data = data.traces.contains_key(&self.builder.name)
-                    || data
-                        .traces
-                        .vectors
-                        .group(&self.builder.name)
-                        .is_some();
+                    || data.traces.vectors.group(&self.builder.name).is_some();
                 (exists_in_math || exists_in_data)
                     && !same_as_editing
                     && !self.builder.name.is_empty()
@@ -1080,39 +1100,38 @@ impl Panel for MathPanel {
                         );
                     }
                     // Picker for a declared group operand (base + shape).
-                    let base_picker = |
-                        ui: &mut Ui,
-                        salt: &str,
-                        label: &str,
-                        cur: &TraceRef,
-                        cur_shape: &mut VectorShape,
-                    | {
-                        let mut sel = cur.0.clone();
-                        let shape_lbl = |s: &VectorShape| match s {
-                            VectorShape::Vector(n) => format!("{n}"),
-                            VectorShape::Matrix { rows, cols } => format!("{rows}×{cols}"),
-                        };
-                        egui::ComboBox::from_id_salt(salt)
-                            .selected_text(format!("{} ({})", label, cur.0))
-                            .show_ui(ui, |ui| {
-                                for (b, s) in &vector_bases {
-                                    ui.selectable_value(
-                                        &mut sel,
-                                        b.0.clone(),
-                                        format!("{} ({})", b.0, shape_lbl(s)),
-                                    );
+                    let base_picker =
+                        |ui: &mut Ui,
+                         salt: &str,
+                         label: &str,
+                         cur: &TraceRef,
+                         cur_shape: &mut VectorShape| {
+                            let mut sel = cur.0.clone();
+                            let shape_lbl = |s: &VectorShape| match s {
+                                VectorShape::Vector(n) => format!("{n}"),
+                                VectorShape::Matrix { rows, cols } => format!("{rows}×{cols}"),
+                            };
+                            egui::ComboBox::from_id_salt(salt)
+                                .selected_text(format!("{} ({})", label, cur.0))
+                                .show_ui(ui, |ui| {
+                                    for (b, s) in &vector_bases {
+                                        ui.selectable_value(
+                                            &mut sel,
+                                            b.0.clone(),
+                                            format!("{} ({})", b.0, shape_lbl(s)),
+                                        );
+                                    }
+                                });
+                            if sel != cur.0 {
+                                if let Some((b, s)) =
+                                    vector_bases.iter().find(|(b, _)| b.0 == sel).cloned()
+                                {
+                                    *cur_shape = s;
+                                    return Some(b);
                                 }
-                            });
-                        if sel != cur.0 {
-                            if let Some((b, s)) =
-                                vector_bases.iter().find(|(b, _)| b.0 == sel).cloned()
-                            {
-                                *cur_shape = s;
-                                return Some(b);
                             }
-                        }
-                        None
-                    };
+                            None
+                        };
 
                     let op_names = [
                         "Element-wise",
@@ -1150,12 +1169,14 @@ impl Panel for MathPanel {
                         Option<(TraceRef, VectorShape)>,
                         VectorBinOp,
                     ) = match op {
-                        VOp::ElementWise { a, sa, b, sb, op: bo } => {
-                            (a.clone(), *sa, Some((b.clone(), *sb)), *bo)
-                        }
-                        VOp::ScalarBroadcast { a, sa, op: bo, .. } => {
-                            (a.clone(), *sa, None, *bo)
-                        }
+                        VOp::ElementWise {
+                            a,
+                            sa,
+                            b,
+                            sb,
+                            op: bo,
+                        } => (a.clone(), *sa, Some((b.clone(), *sb)), *bo),
+                        VOp::ScalarBroadcast { a, sa, op: bo, .. } => (a.clone(), *sa, None, *bo),
                         VOp::Dot { a, sa, b, sb }
                         | VOp::Cross { a, sa, b, sb }
                         | VOp::MatMul { a, sa, b, sb } => {
@@ -1164,9 +1185,7 @@ impl Panel for MathPanel {
                         VOp::Norm { a, sa } | VOp::Transpose { a, sa } => {
                             (a.clone(), *sa, None, VectorBinOp::Mul)
                         }
-                        VOp::ElementIndex { a, sa, .. } => {
-                            (a.clone(), *sa, None, VectorBinOp::Mul)
-                        }
+                        VOp::ElementIndex { a, sa, .. } => (a.clone(), *sa, None, VectorBinOp::Mul),
                     };
                     let (mut na, mut nsa) = (ca, csa);
                     let (mut nb, mut nsb) = cb.unwrap_or_else(|| {
@@ -1209,11 +1228,7 @@ impl Panel for MathPanel {
                                 .selected_text(sel.clone())
                                 .show_ui(ui, |ui| {
                                     for n in &trace_names {
-                                        ui.selectable_value(
-                                            &mut sel,
-                                            n.0.clone(),
-                                            n.0.clone(),
-                                        );
+                                        ui.selectable_value(&mut sel, n.0.clone(), n.0.clone());
                                     }
                                 });
                             if sel != scalar.0 {
