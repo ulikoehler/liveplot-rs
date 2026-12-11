@@ -1,6 +1,6 @@
 //! Scope data: axis settings, display state, and coordinate management.
 
-use crate::data::scene3d::{Camera3DState, ColorAxisSettings, Surface3DDef, XyzSeriesBinding};
+use crate::data::scene3d::{Camera3DState, ColorAxisSettings, XyzSeriesBinding};
 use crate::data::trace_look::TraceLook;
 use crate::data::traces::{TraceRef, TracesCollection};
 use serde::{Deserialize, Serialize};
@@ -260,8 +260,6 @@ pub struct ScopeData {
     pub color_axis: ColorAxisSettings,
     /// Streamed 3D line bindings for XYZ scopes.
     pub xyz_series: Vec<XyzSeriesBinding>,
-    /// Dense math surface definitions for XYZ scopes.
-    pub surfaces3d: Vec<Surface3DDef>,
     /// Automatic shared-math surfaces use an adaptive resolution by default.
     /// Disable this to force `surface_resolution` samples per axis.
     pub surface_resolution_auto: bool,
@@ -391,7 +389,6 @@ impl Default for ScopeData {
             z_axis: AxisSettings::default(),
             color_axis: ColorAxisSettings::default(),
             xyz_series: Vec::new(),
-            surfaces3d: Vec::new(),
             surface_resolution_auto: true,
             surface_resolution: crate::data::math_grid::AUTO_GRID_AXIS_SAMPLES,
             camera3d: Camera3DState::default(),
@@ -1027,12 +1024,8 @@ impl ScopeData {
         if let Some((_, scene)) = &self.scene3d_cache {
             return (scene.bounds, scene.color_bounds);
         }
-        let scene = crate::data::scene3d::build_scene(
-            &self.xyz_series,
-            &self.surfaces3d,
-            traces,
-            self.paused,
-        );
+        let scene =
+            crate::data::scene3d::build_scene(&self.xyz_series, traces, self.paused);
         (scene.bounds, scene.color_bounds)
     }
 

@@ -417,36 +417,6 @@ fn scene_revision(data: &ScopeData, traces: &TracesCollection) -> u64 {
             }
         }
     }
-    data.surfaces3d.len().hash(&mut h);
-    for surface in &data.surfaces3d {
-        surface.name.hash(&mut h);
-        surface.x_expr.hash(&mut h);
-        surface.y_expr.hash(&mut h);
-        surface.z_expr.hash(&mut h);
-        surface.color_expr.hash(&mut h);
-        surface.rows.hash(&mut h);
-        surface.cols.hash(&mut h);
-        surface.u_range.0.to_bits().hash(&mut h);
-        surface.u_range.1.to_bits().hash(&mut h);
-        surface.v_range.0.to_bits().hash(&mut h);
-        surface.v_range.1.to_bits().hash(&mut h);
-        surface.time_window.to_bits().hash(&mut h);
-        surface.visible.hash(&mut h);
-        std::mem::discriminant(&surface.time_mode).hash(&mut h);
-        std::mem::discriminant(&surface.geometry).hash(&mut h);
-        for expr in [
-            &surface.x_expr,
-            &surface.y_expr,
-            &surface.z_expr,
-            &surface.color_expr,
-        ] {
-            if !expr.trim().is_empty() {
-                if let Ok(ast) = crate::data::expr::parse(expr) {
-                    crate::data::scene3d::spatial_dependency_traces(&ast, traces, &mut referenced);
-                }
-            }
-        }
-    }
     referenced.sort();
     referenced.dedup();
     for name in referenced {
@@ -1065,7 +1035,7 @@ pub fn render_xyz_scope(
         } else {
             &data.xyz_series
         };
-        let scene = build_scene(bindings, &data.surfaces3d, traces, data.paused);
+        let scene = build_scene(bindings, traces, data.paused);
         data.scene3d_cache = Some((revision, scene));
     }
     let dt = ui.ctx().input(|i| i.stable_dt).clamp(1.0 / 240.0, 0.25);
@@ -1292,7 +1262,6 @@ pub fn render_xyz_scope(
     }
 
     let scene_has_color_bounds = scene.color_bounds.is_some();
-    let first_surface_error = scene.surface_errors.first().cloned();
 
     // Interactive legend. This reuses the normal scope legend overlay so XYZ
     // rows behave like XY rows: click toggles visibility and Alt-click
@@ -1305,15 +1274,6 @@ pub fn render_xyz_scope(
                 id: crate::panels::scope_legend::xyz_series_item_id(idx),
                 label: crate::data::scene3d::xyz_series_label(series),
                 color: series.look.color,
-                member_ids: Vec::new(),
-                parent: None,
-            });
-        }
-        for (idx, surface) in data.surfaces3d.iter().enumerate() {
-            legend_entries.push(crate::panels::scope_legend::LegendEntryData {
-                id: crate::panels::scope_legend::xyz_surface_item_id(idx),
-                label: format!("mesh: {}", surface.name),
-                color: sample_colormap(data.color_axis.colormap, 0.65),
                 member_ids: Vec::new(),
                 parent: None,
             });
@@ -1334,11 +1294,6 @@ pub fn render_xyz_scope(
                     }) {
                         return !data.xyz_series[idx].visible;
                     }
-                    if let Some((idx, _)) = data.surfaces3d.iter().enumerate().find(|(idx, _)| {
-                        crate::panels::scope_legend::xyz_surface_item_id(*idx) == *id
-                    }) {
-                        return !data.surfaces3d[idx].visible;
-                    }
                     data.legend_hidden_items.contains(id)
                 },
             );
@@ -1351,15 +1306,6 @@ pub fn render_xyz_scope(
                     .contains(&crate::panels::scope_legend::xyz_series_item_id(idx));
                 if series.visible != visible {
                     series.visible = visible;
-                    changed = true;
-                }
-            }
-            for (idx, surface) in data.surfaces3d.iter_mut().enumerate() {
-                let visible = !result
-                    .hidden_items
-                    .contains(&crate::panels::scope_legend::xyz_surface_item_id(idx));
-                if surface.visible != visible {
-                    surface.visible = visible;
                     changed = true;
                 }
             }
@@ -1383,17 +1329,6 @@ pub fn render_xyz_scope(
 
     if data.color_axis.enabled && scene_has_color_bounds {
         draw_colorbar(&painter, rect, &data.color_axis, font, text_color);
-    }
-
-    // Surface expression errors are visible but non-fatal.
-    if let Some((name, err)) = first_surface_error.as_ref() {
-        painter.text(
-            egui::pos2(rect.left() + 8.0, rect.bottom() - 8.0),
-            egui::Align2::LEFT_BOTTOM,
-            format!("surface `{name}`: {err}"),
-            egui::FontId::proportional(11.0),
-            egui::Color32::from_rgb(255, 120, 100),
-        );
     }
 
     data.last_plot_bounds = Some((

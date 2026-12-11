@@ -1,4 +1,4 @@
-//! Simple XYZ demo: one streamed 3D helix plus a parametric math surface.
+//! Simple XYZ demo: one streamed 3D helix plus a rolling vector waterfall surface.
 //!
 //! Run with:
 //! ```bash
@@ -10,7 +10,8 @@
 //! plot: points are snapped to nearby scene geometry when possible.
 
 use eframe::{egui, NativeOptions};
-use liveplot::data::scene3d::{Color3DSource, Surface3DDef, XyzSeriesBinding};
+use liveplot::data::scene3d::{Axis3DSource, Color3DSource, XyzSeriesBinding};
+use liveplot::sink::VectorTrace;
 use liveplot::data::scope::{AxisType, ScopeType, ValueFormat};
 use liveplot::{channel_plot, LivePlotPanel, PlotPoint, PlotSink, Trace};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -23,6 +24,7 @@ struct DemoData {
     x: Trace,
     y: Trace,
     z: Trace,
+    waterfall: VectorTrace,
 }
 
 fn create_demo() -> (DemoData, LivePlotPanel) {
@@ -30,6 +32,7 @@ fn create_demo() -> (DemoData, LivePlotPanel) {
     let x = sink.create_trace("helix-x", None);
     let y = sink.create_trace("helix-y", None);
     let z = sink.create_trace("helix-z", None);
+    let waterfall = sink.create_vector_trace("waterfall", 32, None);
 
     let mut plot = LivePlotPanel::new(rx);
     plot.traces_data.max_points = 4_000;
@@ -48,23 +51,29 @@ fn create_demo() -> (DemoData, LivePlotPanel) {
         helix.label = "live helix".to_string();
         helix.color = Color3DSource::Z;
         helix.max_render_points = 2_000;
-        scope.xyz_series = vec![helix];
-
-        scope.surfaces3d = vec![Surface3DDef {
-            name: "sin/cos surface".to_string(),
-            x_expr: "u".to_string(),
-            y_expr: "v".to_string(),
-            z_expr: "0.35 * sin(4*u) * cos(4*v)".to_string(),
-            rows: 55,
-            cols: 55,
-            u_range: (-1.0, 1.0),
-            v_range: (-1.0, 1.0),
+        let mut waterfall_row = XyzSeriesBinding {
+            x: Axis3DSource::Index,
+            y: Axis3DSource::Time,
+            z: Axis3DSource::Trace("waterfall".into()),
+            color: Color3DSource::Z,
+            label: "rolling vector surface".to_string(),
             ..Default::default()
-        }];
+        };
+        waterfall_row.visible = true;
+        scope.xyz_series = vec![helix, waterfall_row];
     }
     plot.liveplot_panel.update_data(&plot.traces_data);
 
-    (DemoData { sink, x, y, z }, plot)
+    (
+        DemoData {
+            sink,
+            x,
+            y,
+            z,
+            waterfall,
+        },
+        plot,
+    )
 }
 
 fn unix_now() -> f64 {
@@ -103,6 +112,16 @@ fn spawn_feed(data: DemoData) {
             let _ = data.sink.send_points(&data.x, xs);
             let _ = data.sink.send_points(&data.y, ys);
             let _ = data.sink.send_points(&data.z, zs);
+            let phase = sample_index as f64 / SAMPLE_RATE_HZ;
+            let values: Vec<f64> = (0..32)
+                .map(|i| {
+                    let u = i as f64 / 31.0;
+                    0.35 * (4.0 * u + phase).sin() * (3.0 * u - phase * 0.7).cos()
+                })
+                .collect();
+            let _ = data
+                .sink
+                .send_vector_point(&data.waterfall, base_time, &values);
             sample_index = sample_index.wrapping_add(CHUNK_POINTS as u64);
             std::thread::sleep(Duration::from_millis(
                 (1000.0 * CHUNK_POINTS as f64 / SAMPLE_RATE_HZ) as u64,
@@ -120,7 +139,7 @@ impl eframe::App for XyzDemoApp {
         egui::CentralPanel::default().show(ui, |ui| {
             ui.heading("LivePlot XYZ demo");
             ui.label(
-                "Streamed 3D helix over a math surface. Drag to orbit, scroll to zoom; \
+                "Streamed 3D helix over a row-detected rolling vector surface. Drag to orbit, scroll to zoom; \
                  measurements and markers can be placed by clicking scene geometry.",
             );
             self.plot.update_embedded(ui);

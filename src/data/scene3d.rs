@@ -127,21 +127,6 @@ impl XyzSeriesBinding {
     }
 }
 
-/// How the `v` coordinate of a math surface is interpreted.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub enum SurfaceTimeMode3D {
-    /// Static parametric `(u,v)` surface evaluated at the latest input time.
-    #[default]
-    Static,
-    /// Rolling-time surface: normalized `v` maps linearly into
-    /// `[latest - time_window, latest]`. This is the `(x,t,z)` waterfall mode.
-    Rolling,
-    /// Stacked time snapshots: row `v` maps to discrete times separated by
-    /// `time_window` seconds (despite the field name, in this mode
-    /// `time_window` is the snapshot interval `dt`).
-    Snapshots,
-}
-
 /// How evaluated surface rows are presented.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SurfaceGeometry3D {
@@ -151,114 +136,6 @@ pub enum SurfaceGeometry3D {
     /// Render each time/v row as an independent line strip. This is the
     /// natural presentation for stacked `(x,y)` time snapshots.
     RowLines,
-}
-
-/// Dense parametric math surface definition.
-///
-/// Expressions are evaluated sequentially per vertex: first `x_expr`, then
-/// `y_expr` (which may refer to `x`), then `z_expr` (which may refer to `x`
-/// and `y`), and finally `color_expr` (which may refer to all spatial
-/// coordinates). Available variables are `u`, `v`, `t`, `x`, `y`, `z`,
-/// trace references `{name}`, and explicit-time samples `at({name}, expr)`.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Surface3DDef {
-    pub name: String,
-    pub x_expr: String,
-    pub y_expr: String,
-    pub z_expr: String,
-    /// Empty means "use z" as the scalar color value.
-    pub color_expr: String,
-    /// Number of rows in the `v` direction.
-    pub rows: usize,
-    /// Number of columns in the `u` direction.
-    pub cols: usize,
-    pub u_range: (f64, f64),
-    pub v_range: (f64, f64),
-    pub time_mode: SurfaceTimeMode3D,
-    pub geometry: SurfaceGeometry3D,
-    /// Rolling window for [`SurfaceTimeMode3D::Rolling`], snapshot interval
-    /// for [`SurfaceTimeMode3D::Snapshots`], ignored for static surfaces.
-    pub time_window: f64,
-    pub visible: bool,
-}
-
-impl Default for Surface3DDef {
-    fn default() -> Self {
-        Self {
-            name: "surface".to_string(),
-            x_expr: "u".to_string(),
-            y_expr: "v".to_string(),
-            z_expr: "0".to_string(),
-            color_expr: String::new(),
-            rows: 65,
-            cols: 65,
-            u_range: (-1.0, 1.0),
-            v_range: (-1.0, 1.0),
-            time_mode: SurfaceTimeMode3D::Static,
-            geometry: SurfaceGeometry3D::Mesh,
-            time_window: 10.0,
-            visible: true,
-        }
-    }
-}
-
-impl Surface3DDef {
-    /// Rolling waterfall preset for a declared vector group: axes are
-    /// `(element index u, time t, value)`, with value also used as color.
-    ///
-    /// `vector_base` must be declared in the vector registry; elements are
-    /// sampled as `base[u]` at time `t` via `at_elem`.
-    pub fn rolling_vector_waterfall(
-        vector_base: impl Into<String>,
-        element_count: usize,
-        time_window: f64,
-    ) -> Self {
-        let base = vector_base.into();
-        Self {
-            name: format!("{base} waterfall"),
-            x_expr: "u".to_string(),
-            y_expr: "t".to_string(),
-            z_expr: format!("at_elem({{{base}}}, u, t)"),
-            rows: 65,
-            cols: element_count.max(2),
-            u_range: (0.0, element_count.saturating_sub(1) as f64),
-            v_range: (0.0, 1.0),
-            time_mode: SurfaceTimeMode3D::Rolling,
-            geometry: SurfaceGeometry3D::Mesh,
-            time_window,
-            visible: true,
-            ..Default::default()
-        }
-    }
-
-    /// Stacked `(x,y)` time-snapshot preset for two declared vector groups.
-    /// Each row is one time snapshot drawn as a separate XY polyline; z is
-    /// the snapshot time and color defaults to z/time.
-    pub fn stacked_vector_xy_snapshots(
-        x_vector_base: impl Into<String>,
-        y_vector_base: impl Into<String>,
-        element_count: usize,
-        snapshot_count: usize,
-        snapshot_dt: f64,
-    ) -> Self {
-        let xbase = x_vector_base.into();
-        let ybase = y_vector_base.into();
-        Self {
-            name: format!("{xbase}/{ybase} time stack"),
-            x_expr: format!("at_elem({{{xbase}}}, u, t)"),
-            y_expr: format!("at_elem({{{ybase}}}, u, t)"),
-            z_expr: "t".to_string(),
-            rows: snapshot_count.max(2),
-            cols: element_count.max(2),
-            u_range: (0.0, element_count.saturating_sub(1) as f64),
-            v_range: (0.0, 1.0),
-            time_mode: SurfaceTimeMode3D::Snapshots,
-            geometry: SurfaceGeometry3D::RowLines,
-            time_window: snapshot_dt,
-            visible: true,
-            ..Default::default()
-        }
-    }
 }
 
 /// Settings for the independent scalar/color axis.
@@ -350,8 +227,6 @@ pub struct Scene3D {
     /// Finite scalar-color bounds, if any scalar-colored geometry exists.
     pub color_bounds: Option<(f64, f64)>,
     pub latest_time: Option<f64>,
-    /// Non-fatal surface parse/evaluation errors, keyed by surface name.
-    pub surface_errors: Vec<(String, String)>,
 }
 
 /// Monotonic last-sample-hold sampler. Because output timestamps are produced
@@ -1280,15 +1155,6 @@ pub fn eval_spatial(expr: &Expr, ctx: &mut SpatialEvalContext<'_>) -> f64 {
     }
 }
 
-fn parse_non_empty(src: &str, field: &str) -> Result<Expr, String> {
-    let src = if src.trim().is_empty() {
-        "0"
-    } else {
-        src.trim()
-    };
-    parse(src).map_err(|e| format!("{field}: {e}"))
-}
-
 /// Collect actual data dependencies of a spatial expression. In particular,
 /// `at_elem({vector}, …)` depends on the vector group's element traces rather
 /// than on the (usually nonexistent) base trace itself.
@@ -1328,110 +1194,6 @@ pub fn spatial_dependency_traces(expr: &Expr, traces: &TracesCollection, out: &m
     }
 }
 
-fn latest_time_for_exprs(exprs: &[&Expr], traces: &TracesCollection, paused: bool) -> Option<f64> {
-    let mut latest = None;
-    for expr in exprs {
-        let mut deps = Vec::new();
-        spatial_dependency_traces(expr, traces, &mut deps);
-        deps.sort();
-        deps.dedup();
-        for name in deps {
-            if let Some(pts) = traces.get_points_ref(&name, paused) {
-                if let Some(p) = pts.back() {
-                    latest = Some(latest.map_or(p[0], |v: f64| v.max(p[0])));
-                }
-            }
-        }
-    }
-    latest
-}
-
-/// Evaluate one dense math surface.
-pub fn evaluate_surface(
-    def: &Surface3DDef,
-    traces: &TracesCollection,
-    paused: bool,
-) -> Result<Option<SurfaceInstance3D>, String> {
-    if !def.visible || def.rows < 2 || def.cols < 2 {
-        return Ok(None);
-    }
-    // Moderate-resolution guard: this is a CPU renderer input, not an offline
-    // mesh generator. Applications can still set higher values explicitly by
-    // constructing/evaluating a custom def; scope UI clamps to this range.
-    let rows = def.rows.min(256);
-    let cols = def.cols.min(256);
-
-    let x_ast = parse_non_empty(&def.x_expr, "x expression")?;
-    let y_ast = parse_non_empty(&def.y_expr, "y expression")?;
-    let z_ast = parse_non_empty(&def.z_expr, "z expression")?;
-    let color_ast = if def.color_expr.trim().is_empty() {
-        None
-    } else {
-        Some(parse_non_empty(&def.color_expr, "color expression")?)
-    };
-
-    let exprs: Vec<&Expr> = [&x_ast, &y_ast, &z_ast]
-        .into_iter()
-        .chain(color_ast.iter())
-        .collect();
-    let latest = latest_time_for_exprs(&exprs, traces, paused).unwrap_or(0.0);
-
-    let len = rows * cols;
-    let mut positions = Vec::with_capacity(len);
-    let mut color_values = Vec::with_capacity(len);
-
-    for row in 0..rows {
-        let fv = if rows == 1 {
-            0.0
-        } else {
-            row as f64 / (rows - 1) as f64
-        };
-        let v = def.v_range.0 + (def.v_range.1 - def.v_range.0) * fv;
-        let t = match def.time_mode {
-            SurfaceTimeMode3D::Static => latest,
-            SurfaceTimeMode3D::Rolling => latest - def.time_window.max(0.0) * (1.0 - fv),
-            SurfaceTimeMode3D::Snapshots => {
-                latest - def.time_window.max(0.0) * (rows.saturating_sub(1 + row) as f64)
-            }
-        };
-        for col in 0..cols {
-            let fu = if cols == 1 {
-                0.0
-            } else {
-                col as f64 / (cols - 1) as f64
-            };
-            let u = def.u_range.0 + (def.u_range.1 - def.u_range.0) * fu;
-            let mut ctx = SpatialEvalContext {
-                u,
-                v,
-                t,
-                x: 0.0,
-                y: 0.0,
-                z: 0.0,
-                traces,
-                paused,
-            };
-            ctx.x = eval_spatial(&x_ast, &mut ctx);
-            ctx.y = eval_spatial(&y_ast, &mut ctx);
-            ctx.z = eval_spatial(&z_ast, &mut ctx);
-            let c = color_ast
-                .as_ref()
-                .map_or(ctx.z, |ast| eval_spatial(ast, &mut ctx));
-            positions.push([ctx.x, ctx.y, ctx.z]);
-            color_values.push(c);
-        }
-    }
-
-    Ok(Some(SurfaceInstance3D {
-        label: def.name.clone(),
-        rows,
-        cols,
-        geometry: def.geometry,
-        positions,
-        color_values,
-    }))
-}
-
 #[inline]
 fn extend_bounds(bounds: &mut Option<([f64; 3], [f64; 3])>, p: [f64; 3]) {
     if !p.iter().all(|v| v.is_finite()) {
@@ -1465,7 +1227,6 @@ fn extend_color_bounds(bounds: &mut Option<(f64, f64)>, v: f64) {
 /// Build all line and surface instances in one pass and compute scene bounds.
 pub fn build_scene(
     bindings: &[XyzSeriesBinding],
-    surface_defs: &[Surface3DDef],
     traces: &TracesCollection,
     paused: bool,
 ) -> Scene3D {
@@ -1530,23 +1291,7 @@ pub fn build_scene(
             pts.back().map(|p| p[0])
         })
         .reduce(f64::max);
-    for def in surface_defs {
-        match evaluate_surface(def, traces, paused) {
-            Ok(Some(surface)) => {
-                for &p in &surface.positions {
-                    extend_bounds(&mut scene.bounds, p);
-                }
-                for &c in &surface.color_values {
-                    extend_color_bounds(&mut scene.color_bounds, c);
-                }
-                scene.surfaces.push(surface);
-            }
-            Ok(None) => {}
-            Err(err) => {
-                scene.surface_errors.push((def.name.clone(), err));
-            }
-        }
-    }
+
     scene
 }
 
@@ -1676,29 +1421,7 @@ mod tests {
         assert_eq!(line.color_values.len(), line.positions.len());
     }
 
-    #[test]
-    fn rolling_surface_evaluates_dense_grid() {
-        let mut traces = TracesCollection::default();
-        let pts: Vec<[f64; 2]> = (0..20).map(|i| [i as f64, (i as f64).sin()]).collect();
-        add_trace(&mut traces, "sig", &pts);
-        let def = Surface3DDef {
-            x_expr: "u".into(),
-            y_expr: "t".into(),
-            z_expr: "at({sig}, t)".into(),
-            rows: 5,
-            cols: 7,
-            time_mode: SurfaceTimeMode3D::Rolling,
-            time_window: 4.0,
-            ..Default::default()
-        };
-        let surface = evaluate_surface(&def, &traces, false).unwrap().unwrap();
-        assert_eq!(surface.positions.len(), 35);
-        assert_eq!(surface.color_values.len(), 35);
-        assert!(surface
-            .positions
-            .iter()
-            .any(|p| p.iter().all(|v| v.is_finite())));
-    }
+
 
     #[test]
     fn build_scene_handles_fifty_1khz_series_after_ten_chunks() {
@@ -1734,7 +1457,7 @@ mod tests {
             });
         }
         let start = std::time::Instant::now();
-        let scene = build_scene(&bindings, &[], &traces, false);
+        let scene = build_scene(&bindings, &traces, false);
         let elapsed = start.elapsed();
         assert_eq!(scene.lines.len(), 50);
         assert!(scene.lines.iter().all(|l| l.positions.len() == 1_000));
@@ -1783,54 +1506,9 @@ mod tests {
         assert_eq!(line.color_values[1], base + 0.002);
     }
 
-    #[test]
-    fn rolling_vector_waterfall_uses_at_elem() {
-        let mut traces = TracesCollection::default();
-        traces
-            .vectors
-            .declare("sig", crate::data::vector::VectorShape::Vector(4));
-        for element in 0..4 {
-            let pts: Vec<[f64; 2]> = (15..20)
-                .map(|t| [t as f64, element as f64 + t as f64 * 0.1])
-                .collect();
-            add_trace(&mut traces, &format!("sig[{element}]"), &pts);
-        }
-        let def = Surface3DDef::rolling_vector_waterfall("sig", 4, 4.0);
-        let surface = evaluate_surface(&def, &traces, false).unwrap().unwrap();
-        assert_eq!(surface.rows, 65);
-        assert_eq!(surface.cols, 4);
-        // Last row is latest time and therefore fully populated.
-        let base = (surface.rows - 1) * surface.cols;
-        assert!(surface.positions[base..]
-            .iter()
-            .all(|p| p.iter().all(|v| v.is_finite())));
-        assert_eq!(surface.positions[base + 3][0], 3.0);
-    }
 
-    #[test]
-    fn stacked_vector_xy_snapshots_are_row_lines() {
-        let mut traces = TracesCollection::default();
-        traces
-            .vectors
-            .declare("xs", crate::data::vector::VectorShape::Vector(3));
-        traces
-            .vectors
-            .declare("ys", crate::data::vector::VectorShape::Vector(3));
-        for element in 0..3 {
-            let xs: Vec<[f64; 2]> = (0..11).map(|t| [t as f64, element as f64]).collect();
-            let ys: Vec<[f64; 2]> = (0..11).map(|t| [t as f64, (element + t) as f64]).collect();
-            add_trace(&mut traces, &format!("xs[{element}]"), &xs);
-            add_trace(&mut traces, &format!("ys[{element}]"), &ys);
-        }
-        let def = Surface3DDef::stacked_vector_xy_snapshots("xs", "ys", 3, 3, 2.0);
-        let surface = evaluate_surface(&def, &traces, false).unwrap().unwrap();
-        assert_eq!(surface.geometry, SurfaceGeometry3D::RowLines);
-        assert_eq!(surface.positions.len(), 9);
-        // Snapshot times are latest=10, then 8, then 6; rows are oldest→latest.
-        assert_eq!(surface.positions[0][2], 6.0);
-        assert_eq!(surface.positions[3][2], 8.0);
-        assert_eq!(surface.positions[6][2], 10.0);
-    }
+
+
 
     #[test]
     fn xyz_vector_groups_form_current_time_polyline() {
@@ -1851,7 +1529,7 @@ mod tests {
             z: Axis3DSource::Trace(TraceRef::new("zv")),
             ..Default::default()
         };
-        let scene = build_scene(&[binding], &[], &traces, false);
+        let scene = build_scene(&[binding], &traces, false);
         assert_eq!(scene.lines.len(), 1);
         assert!(scene.surfaces.is_empty());
         assert_eq!(scene.lines[0].positions.len(), 3);
@@ -1871,7 +1549,7 @@ mod tests {
             z: Axis3DSource::Trace(TraceRef::new("hm")),
             ..Default::default()
         };
-        let scene = build_scene(&[binding], &[], &traces, false);
+        let scene = build_scene(&[binding], &traces, false);
         assert_eq!(scene.surfaces.len(), 1);
         let surface = &scene.surfaces[0];
         assert_eq!((surface.rows, surface.cols), (2, 2));
@@ -1897,7 +1575,7 @@ mod tests {
             z: Axis3DSource::Trace(TraceRef::new("sig")),
             ..Default::default()
         };
-        let scene = build_scene(&[binding], &[], &traces, false);
+        let scene = build_scene(&[binding], &traces, false);
         assert_eq!(scene.surfaces.len(), 1);
         let surface = &scene.surfaces[0];
         assert_eq!(surface.geometry, SurfaceGeometry3D::Mesh);
@@ -1929,7 +1607,7 @@ mod tests {
             z: Axis3DSource::Time,
             ..Default::default()
         };
-        let scene = build_scene(&[binding], &[], &traces, false);
+        let scene = build_scene(&[binding], &traces, false);
         assert_eq!(scene.surfaces.len(), 1);
         let surface = &scene.surfaces[0];
         assert_eq!(surface.geometry, SurfaceGeometry3D::RowLines);

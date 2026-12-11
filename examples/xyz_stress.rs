@@ -10,7 +10,7 @@
 //! ```
 
 use eframe::{egui, NativeOptions};
-use liveplot::data::scene3d::{Surface3DDef, XyzSeriesBinding};
+use liveplot::data::scene3d::{Axis3DSource, Color3DSource, XyzSeriesBinding};
 use liveplot::data::scope::ScopeType;
 use liveplot::sink::VectorTrace;
 use liveplot::{channel_plot, LivePlotPanel, PlotPoint, PlotSink, Trace};
@@ -48,7 +48,7 @@ fn create_data() -> (StressData, LivePlotPanel) {
         scope.x_axis.auto_fit = true;
         scope.y_axis.auto_fit = true;
         scope.z_axis.auto_fit = true;
-        scope.xyz_series = scalar
+        let mut rows: Vec<_> = scalar
             .iter()
             .enumerate()
             .map(|(series, traces)| {
@@ -63,11 +63,15 @@ fn create_data() -> (StressData, LivePlotPanel) {
                 binding
             })
             .collect();
-        scope.surfaces3d = vec![Surface3DDef::rolling_vector_waterfall(
-            "waterfall",
-            WATERFALL_ELEMENTS,
-            2.0,
-        )];
+        rows.push(XyzSeriesBinding {
+            x: Axis3DSource::Index,
+            y: Axis3DSource::Time,
+            z: Axis3DSource::Trace("waterfall".into()),
+            color: Color3DSource::Z,
+            label: "vector waterfall".to_string(),
+            ..Default::default()
+        });
+        scope.xyz_series = rows;
     }
     plot.liveplot_panel.update_data(&plot.traces_data);
 

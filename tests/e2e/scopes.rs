@@ -407,12 +407,7 @@ fn xyz_math_grid_row_automatically_becomes_surface() {
     let traces = &bed.harness.state().traces_data;
     assert!(traces.math_grids.contains_key(&TraceRef("field".into())));
     let scope_data = scope(&bed, 0);
-    let scene = build_scene(
-        &scope_data.xyz_series,
-        &scope_data.surfaces3d,
-        traces,
-        false,
-    );
+    let scene = build_scene(&scope_data.xyz_series, traces, false);
     assert_eq!(scene.lines.len(), 0, "grid row must not render as a line");
     assert_eq!(
         scene.surfaces.len(),
@@ -433,12 +428,7 @@ fn xyz_math_grid_row_automatically_becomes_surface() {
     scope_mut(&mut bed, 0).xyz_series[0].mode = liveplot::data::scene3d::XyzRowMode::Line;
     let traces = &bed.harness.state().traces_data;
     let scope_data = scope(&bed, 0);
-    let scene = build_scene(
-        &scope_data.xyz_series,
-        &scope_data.surfaces3d,
-        traces,
-        false,
-    );
+    let scene = build_scene(&scope_data.xyz_series, traces, false);
     assert_eq!(scene.surfaces.len(), 0);
 }
 
@@ -488,7 +478,7 @@ fn rolling_xt_math_grid_uses_time_as_vertical_axis() {
     assert_eq!(grid.horizontal_axis, liveplot::data::axis1d::GlobalAxis::X);
     assert_eq!(grid.vertical_axis, liveplot::data::axis1d::GlobalAxis::T);
     let scope = scope(&bed, 0);
-    let scene = build_scene(&scope.xyz_series, &scope.surfaces3d, traces, false);
+    let scene = build_scene(&scope.xyz_series, traces, false);
     assert_eq!(scene.surfaces.len(), 1);
     let first = scene.surfaces[0].positions[0];
     assert!((first[0] + 1.0).abs() < 1e-9);
