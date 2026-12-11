@@ -1,4 +1,7 @@
-//! Simple XYZ demo: one streamed 3D helix plus a rolling vector waterfall surface.
+//! Simple 3D demo with separate spatial XYZ and fixed-time XY-time scopes.
+//!
+//! The upper plot is a spatial `(x,y,z)` helix. The lower plot is a rolling
+//! vector waterfall whose right-pointing X axis is the shared time axis.
 //!
 //! Run with:
 //! ```bash
@@ -11,8 +14,8 @@
 
 use eframe::{egui, NativeOptions};
 use liveplot::data::scene3d::{Axis3DSource, Color3DSource, XyzSeriesBinding};
-use liveplot::sink::VectorTrace;
 use liveplot::data::scope::{AxisType, ScopeType, ValueFormat};
+use liveplot::sink::VectorTrace;
 use liveplot::{channel_plot, LivePlotPanel, PlotPoint, PlotSink, Trace};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -36,31 +39,50 @@ fn create_demo() -> (DemoData, LivePlotPanel) {
 
     let mut plot = LivePlotPanel::new(rx);
     plot.traces_data.max_points = 4_000;
-    if let Some(scope) = plot.liveplot_panel.get_data_mut().first_mut() {
-        scope.name = "3D helix + surface".to_string();
-        scope.scope_type = ScopeType::XYZScope;
-        scope.x_axis.axis_type = AxisType::Value(ValueFormat::default());
-        scope.y_axis.axis_type = AxisType::Value(ValueFormat::default());
-        scope.z_axis.axis_type = AxisType::Value(ValueFormat::default());
-        scope.x_axis.auto_fit = true;
-        scope.y_axis.auto_fit = true;
-        scope.z_axis.auto_fit = true;
+    plot.liveplot_panel.add_scope();
+    plot.liveplot_panel.arrange_scopes_vertical();
+    {
+        let mut scopes = plot.liveplot_panel.get_data_mut();
+        if let Some(scope) = scopes.get_mut(0) {
+            scope.name = "spatial XYZ: live helix".to_string();
+            scope.scope_type = ScopeType::XYZScope;
+            scope.x_axis.axis_type = AxisType::Value(ValueFormat::default());
+            scope.y_axis.axis_type = AxisType::Value(ValueFormat::default());
+            scope.z_axis.axis_type = AxisType::Value(ValueFormat::default());
+            scope.x_axis.auto_fit = true;
+            scope.y_axis.auto_fit = true;
+            scope.z_axis.auto_fit = true;
 
-        let mut helix =
-            XyzSeriesBinding::xyz_traces(x.name.clone(), y.name.clone(), z.name.clone());
-        helix.label = "live helix".to_string();
-        helix.color = Color3DSource::Z;
-        helix.max_render_points = 2_000;
-        let mut waterfall_row = XyzSeriesBinding {
-            x: Axis3DSource::Index,
-            y: Axis3DSource::Time,
-            z: Axis3DSource::Trace("waterfall".into()),
-            color: Color3DSource::Z,
-            label: "rolling vector surface".to_string(),
-            ..Default::default()
-        };
-        waterfall_row.visible = true;
-        scope.xyz_series = vec![helix, waterfall_row];
+            let mut helix =
+                XyzSeriesBinding::xyz_traces(x.name.clone(), y.name.clone(), z.name.clone());
+            helix.label = "live helix".to_string();
+            helix.color = Color3DSource::Z;
+            helix.max_render_points = 2_000;
+            scope.xyz_series = vec![helix];
+        }
+        if let Some(scope) = scopes.get_mut(1) {
+            scope.name = "XY-time: rolling vector waterfall".to_string();
+            scope.scope_type = ScopeType::XYTimeScope;
+            scope.time_window = 2.0;
+            scope.x_axis.axis_type = AxisType::Time(Default::default());
+            scope.y_axis.axis_type = AxisType::Value(ValueFormat::default());
+            scope.z_axis.axis_type = AxisType::Value(ValueFormat::default());
+            scope.x_axis.auto_fit = true;
+            scope.y_axis.auto_fit = true;
+            scope.z_axis.auto_fit = true;
+            // The default camera yaw of zero makes the fixed X/time axis point
+            // to the right, like the horizontal time axis of a time scope.
+            scope.camera3d.yaw = 0.0;
+            scope.xyz_series = vec![XyzSeriesBinding {
+                x: Axis3DSource::Time,
+                y: Axis3DSource::Index,
+                z: Axis3DSource::Trace("waterfall".into()),
+                color: Color3DSource::Z,
+                label: "rolling vector surface".to_string(),
+                ..Default::default()
+            }];
+            scope.enforce_xy_time_axis();
+        }
     }
     plot.liveplot_panel.update_data(&plot.traces_data);
 
@@ -108,20 +130,24 @@ fn spawn_feed(data: DemoData) {
                     x: timestamp,
                     y: 0.75 * (2.0 * std::f64::consts::PI * 0.08 * t).sin(),
                 });
+                // Waterfall rows are time snapshots. Ten rows per second is
+                // dense enough to show motion without flooding the CPU mesh.
+                if i % 5 == 0 {
+                    let phase = sample as f64 / SAMPLE_RATE_HZ;
+                    let values: Vec<f64> = (0..32)
+                        .map(|element| {
+                            let u = element as f64 / 31.0;
+                            0.35 * (4.0 * u + phase).sin() * (3.0 * u - phase * 0.7).cos()
+                        })
+                        .collect();
+                    let _ = data
+                        .sink
+                        .send_vector_point(&data.waterfall, timestamp, &values);
+                }
             }
             let _ = data.sink.send_points(&data.x, xs);
             let _ = data.sink.send_points(&data.y, ys);
             let _ = data.sink.send_points(&data.z, zs);
-            let phase = sample_index as f64 / SAMPLE_RATE_HZ;
-            let values: Vec<f64> = (0..32)
-                .map(|i| {
-                    let u = i as f64 / 31.0;
-                    0.35 * (4.0 * u + phase).sin() * (3.0 * u - phase * 0.7).cos()
-                })
-                .collect();
-            let _ = data
-                .sink
-                .send_vector_point(&data.waterfall, base_time, &values);
             sample_index = sample_index.wrapping_add(CHUNK_POINTS as u64);
             std::thread::sleep(Duration::from_millis(
                 (1000.0 * CHUNK_POINTS as f64 / SAMPLE_RATE_HZ) as u64,

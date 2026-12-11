@@ -1,6 +1,7 @@
 //! CAT-SCP / CAT-XY — multi-scope management and XY plotting.
 
 use liveplot::data::scope::ScopeType;
+use liveplot::Panel;
 use liveplot::TraceRef;
 
 use crate::harness::*;
@@ -460,6 +461,168 @@ fn rolling_xt_math_grid_uses_time_as_vertical_axis() {
     assert!((first[0] + 1.0).abs() < 1e-9);
     assert!(first[1] >= 0.0);
     assert!((first[2] - (first[0] + first[1])).abs() < 1e-9);
+}
+
+
+#[test]
+fn xy_time_scope_has_fixed_time_x_and_no_spatial_x_axis() {
+    use liveplot::data::scene3d::{build_scene_with_time_window, Axis3DSource, XyzSeriesBinding};
+    use liveplot::data::scope::AxisType;
+
+    let mut bed = make_test_bed();
+    let value_trace = bed.sink.create_trace("value", None);
+    bed.sink
+        .send_points(
+            &value_trace,
+            crate::signals::gen(&SignalSpec::sine(1.0), 100, 100.0, 1000.0),
+        )
+        .unwrap();
+    {
+        let s = scope_mut(&mut bed, 0);
+        s.scope_type = ScopeType::XYTimeScope;
+        s.time_window = 0.5;
+        s.x_axis.auto_fit = true;
+        s.xyz_series.push(XyzSeriesBinding {
+            // Intentionally wrong before enforcement: the scope type owns X.
+            x: Axis3DSource::Index,
+            y: Axis3DSource::Trace(TraceRef("value".into())),
+            z: Axis3DSource::Constant(0.0),
+            ..Default::default()
+        });
+    }
+    steps(&mut bed, 4);
+    // A later streaming chunk must move the fixed time axis immediately to
+    // the newest configured window. Spatial-axis smoothing must not make the
+    // time axis lag behind and clip new data at the right edge.
+    bed.sink
+        .send_points(
+            &value_trace,
+            crate::signals::gen(&SignalSpec::sine(1.0), 100, 100.0, 1001.0),
+        )
+        .unwrap();
+    steps(&mut bed, 4);
+
+    let scope_data = scope(&bed, 0);
+    assert!(matches!(scope_data.x_axis.axis_type, AxisType::Time(_)));
+    assert!(matches!(scope_data.xyz_series[0].x, Axis3DSource::Time));
+    let latest = 1001.0 + 99.0 / 100.0;
+    assert!(
+        (scope_data.x_axis.bounds.1 - latest).abs() < 1e-9,
+        "XY-time auto-fit should pin the right edge to the newest sample: {:?}",
+        scope_data.x_axis.bounds
+    );
+    assert!(
+        ((scope_data.x_axis.bounds.1 - scope_data.x_axis.bounds.0) - 0.5).abs() < 1e-9,
+        "XY-time auto-fit should keep the configured fixed time window: {:?}",
+        scope_data.x_axis.bounds
+    );
+
+    let scene = build_scene_with_time_window(
+        &scope_data.xyz_series,
+        &bed.harness.state().traces_data,
+        false,
+        Some(scope_data.time_window),
+    );
+    assert_eq!(scene.lines.len(), 1);
+    assert!(scene.lines[0]
+        .positions
+        .iter()
+        .all(|p| p[0] >= latest - 0.5 - 1e-9));
+
+    let traces = &bed.harness.state().traces_data;
+    assert!(!traces.contains_key(&TraceRef("x".into())));
+    assert!(traces.contains_key(&TraceRef("y".into())));
+    assert!(traces.contains_key(&TraceRef("z".into())));
+    assert!(traces.contains_key(&TraceRef("t".into())));
+
+    bed.harness.state_mut().set_x_range((20.0, 21.5));
+    assert_eq!(scope(&bed, 0).x_axis.bounds, (20.0, 21.5));
+    assert_eq!(scope(&bed, 0).time_window, 1.5);
+}
+
+
+#[test]
+fn xyz_demo_style_scopes_arrange_vertically() {
+    use liveplot::persistence::{ScopeLayoutDirectionSerde, ScopeLayoutNodeSerde};
+
+    let mut panel = liveplot::LiveplotPanel::default();
+    let second = panel.add_scope();
+    panel.arrange_scopes_vertical();
+
+    let Some(ScopeLayoutNodeSerde::Linear {
+        direction: ScopeLayoutDirectionSerde::Vertical,
+        children,
+    }) = panel.scope_layout_state()
+    else {
+        panic!("two demo scopes should be arranged in one vertical layout");
+    };
+    let pane_ids: Vec<usize> = children
+        .iter()
+        .filter_map(|child| match child {
+            ScopeLayoutNodeSerde::Pane { scope_id } => Some(*scope_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(pane_ids, vec![0, second]);
+}
+
+#[test]
+fn xyz_settings_have_no_preset_buttons_or_advanced_row_groups() {
+    use egui_kittest::kittest::Queryable;
+
+    let mut bed = make_test_bed();
+    {
+        let s = scope_mut(&mut bed, 0);
+        s.scope_type = ScopeType::XYZScope;
+        s.xyz_series.push(Default::default());
+    }
+    find_panel_mut::<liveplot::panels::TracesPanel>(&mut bed)
+        .unwrap()
+        .state_mut()
+        .visible = true;
+    steps(&mut bed, 3);
+
+    for absent in [
+        "Add XYZ series",
+        "Add XY-time series",
+        "advanced row 1",
+    ] {
+        assert!(
+            bed.harness.query_all_by_label_contains(absent).next().is_none(),
+            "obsolete XYZ editor control still exists: {absent}"
+        );
+    }
+    let xy_time_node = bed
+        .harness
+        .query_all_by_label_contains("XY-time-Scope")
+        .next()
+        .expect("XY-time scope type selector should exist");
+    xy_time_node.click();
+    bed.harness.step();
+    assert_eq!(scope(&bed, 0).scope_type, ScopeType::XYTimeScope);
+    assert!(matches!(
+        scope(&bed, 0).xyz_series[0].x,
+        liveplot::data::scene3d::Axis3DSource::Time
+    ));
+
+    let xyz_node = bed
+        .harness
+        .query_all_by_label_contains("XYZ-Scope")
+        .next()
+        .expect("XYZ scope type selector should exist");
+    xyz_node.click();
+    bed.harness.step();
+    assert_eq!(scope(&bed, 0).scope_type, ScopeType::XYZScope);
+    assert!(matches!(
+        scope(&bed, 0).xyz_series[0].x,
+        liveplot::data::scene3d::Axis3DSource::None
+    ));
+
+    assert!(bed
+        .harness
+        .query_all_by_label_contains("Add row")
+        .next()
+        .is_some());
 }
 
 #[test]

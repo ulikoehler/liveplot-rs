@@ -473,14 +473,17 @@ impl LivePlotPanel {
         self.pending_view_change.take()
     }
 
-    /// Set the X-axis range on all TimeScope scopes and suppress the next
-    /// view-change emission to avoid feedback loops when syncing across tabs.
-    ///
-    /// XY-mode scopes are not affected.
+    /// Set the X-axis range on all scopes with a fixed time axis and suppress
+    /// the next view-change emission to avoid feedback loops when syncing
+    /// across tabs. Spatial-value XY/XYZ scopes are not affected.
     pub fn set_x_range(&mut self, x_range: (f64, f64)) {
         self.suppress_next_view_change_emit = true;
         for scope in self.liveplot_panel.get_data_mut() {
-            if scope.scope_type == crate::data::scope::ScopeType::TimeScope {
+            if matches!(
+                scope.scope_type,
+                crate::data::scope::ScopeType::TimeScope
+                    | crate::data::scope::ScopeType::XYTimeScope
+            ) {
                 scope.x_axis.bounds = x_range;
                 scope.time_window = x_range.1 - x_range.0;
             }

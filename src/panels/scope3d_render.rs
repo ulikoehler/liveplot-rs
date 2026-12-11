@@ -5,8 +5,8 @@
 //! allocation overhead for high-rate multi-trace workloads.
 
 use crate::data::scene3d::{
-    build_scene, normalize_color_value, sample_colormap, Axis3DSource, Color3DSource, Scene3D,
-    SurfaceGeometry3D,
+    build_scene_with_time_window, normalize_color_value, sample_colormap, Axis3DSource,
+    Color3DSource, Scene3D, SurfaceGeometry3D,
 };
 use crate::data::scope::ScopeData;
 use crate::data::traces::{TraceRef, TracesCollection};
@@ -390,6 +390,10 @@ fn hash_trace_state(
 fn scene_revision(data: &ScopeData, traces: &TracesCollection) -> u64 {
     let mut h = DefaultHasher::new();
     data.paused.hash(&mut h);
+    data.scope_type.is_xy_time().hash(&mut h);
+    if data.scope_type.is_xy_time() {
+        data.time_window.to_bits().hash(&mut h);
+    }
     traces.axis_generation.hash(&mut h);
     traces.math_grid_generation.hash(&mut h);
     data.xyz_series.len().hash(&mut h);
@@ -1031,6 +1035,8 @@ pub fn render_xyz_scope(
         data.fit_xyz_view();
     }
 
+    data.enforce_xy_time_axis();
+
     let revision = scene_revision(data, traces);
     let cache_valid = data
         .scene3d_cache
@@ -1060,15 +1066,27 @@ pub fn render_xyz_scope(
         } else {
             &data.xyz_series
         };
-        let scene = build_scene(bindings, traces, data.paused);
+        let time_window = data.scope_type.is_xy_time().then_some(data.time_window);
+        let scene = build_scene_with_time_window(bindings, traces, data.paused, time_window);
         data.scene3d_cache = Some((revision, scene));
     }
     let dt = ui.ctx().input(|i| i.stable_dt).clamp(1.0 / 240.0, 0.25);
-    let (scene_bounds_target, scene_color_target) = {
+    let (scene_bounds_target, scene_color_target, scene_latest_time) = {
         let scene: &Scene3D = &data.scene3d_cache.as_ref().unwrap().1;
-        (scene.bounds, scene.color_bounds)
+        (scene.bounds, scene.color_bounds, scene.latest_time)
     };
-    let stable_bounds = stabilized_xyz_bounds(data, scene_bounds_target, dt);
+    let mut stable_bounds = stabilized_xyz_bounds(data, scene_bounds_target, dt);
+    if data.scope_type.is_xy_time() {
+        if let (Some(stable), Some(latest)) = (stable_bounds.as_mut(), scene_latest_time) {
+            // A time scope's horizontal axis is not a spatial quantity whose
+            // noisy extrema need smoothing. Pin it exactly to the configured
+            // rolling window; otherwise the exponential XYZ smoothing lags
+            // behind live data and clips new samples near the right edge.
+            let window = data.time_window.max(1e-9);
+            stable.0[0] = latest - window;
+            stable.1[0] = latest;
+        }
+    }
 
     // Mirror auto-fitted scene bounds back into the axis settings. Besides
     // making the numeric controls meaningful, this lets users disable auto-fit
@@ -1150,7 +1168,14 @@ pub fn render_xyz_scope(
             raw_bounds.1[i] = axis_settings.bounds.1;
         }
     }
-    let bounds = padded_bounds(Some(raw_bounds));
+    let mut bounds = padded_bounds(Some(raw_bounds));
+    if data.scope_type.is_xy_time() {
+        // Spatial axes receive a small visual margin, but the fixed time axis
+        // is semantic: its displayed normalized range must remain exactly the
+        // configured/manual time window rather than an implicitly widened one.
+        bounds.0[0] = raw_bounds.0[0];
+        bounds.1[0] = raw_bounds.1[0];
+    }
     let projector = Projector::new(
         bounds,
         data.camera3d.center,

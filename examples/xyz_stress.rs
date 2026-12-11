@@ -1,7 +1,8 @@
 //! XYZ stress demo: 50 streamed 3D traces at 1 kHz in chunks of 100 points.
 //!
-//! The demo preconfigures one XYZ scope with fifty independent `(x,y,z)` line
-//! series (150 scalar input traces) plus one rolling vector waterfall surface.
+//! The demo preconfigures separate spatial XYZ and fixed-time XY-time scopes:
+//! fifty independent `(x,y,z)` line series (150 scalar input traces) in the
+//! spatial plot plus one rolling vector waterfall surface in the time plot.
 //! It is intended as a CPU-performance smoke test for the epaint 3D renderer.
 //!
 //! Run with:
@@ -41,37 +42,50 @@ fn create_data() -> (StressData, LivePlotPanel) {
 
     let mut plot = LivePlotPanel::new(rx);
     plot.traces_data.max_points = 2_000;
-    if let Some(scope) = plot.liveplot_panel.get_data_mut().first_mut() {
-        scope.name = "XYZ stress".to_string();
-        scope.scope_type = ScopeType::XYZScope;
-        scope.time_window = 2.0;
-        scope.x_axis.auto_fit = true;
-        scope.y_axis.auto_fit = true;
-        scope.z_axis.auto_fit = true;
-        let mut rows: Vec<_> = scalar
-            .iter()
-            .enumerate()
-            .map(|(series, traces)| {
-                let mut binding = XyzSeriesBinding::xyz_traces(
-                    traces[0].name.clone(),
-                    traces[1].name.clone(),
-                    traces[2].name.clone(),
-                );
-                binding.label = format!("series {series}");
-                binding.max_render_points = 1_000;
-                binding.look = liveplot::data::trace_look::TraceLook::new(series);
-                binding
-            })
-            .collect();
-        rows.push(XyzSeriesBinding {
-            x: Axis3DSource::Index,
-            y: Axis3DSource::Time,
-            z: Axis3DSource::Trace("waterfall".into()),
-            color: Color3DSource::Z,
-            label: "vector waterfall".to_string(),
-            ..Default::default()
-        });
-        scope.xyz_series = rows;
+    plot.liveplot_panel.add_scope();
+    plot.liveplot_panel.arrange_scopes_vertical();
+    {
+        let mut scopes = plot.liveplot_panel.get_data_mut();
+        if let Some(scope) = scopes.get_mut(0) {
+            scope.name = "spatial XYZ stress".to_string();
+            scope.scope_type = ScopeType::XYZScope;
+            scope.x_axis.auto_fit = true;
+            scope.y_axis.auto_fit = true;
+            scope.z_axis.auto_fit = true;
+            scope.xyz_series = scalar
+                .iter()
+                .enumerate()
+                .map(|(series, traces)| {
+                    let mut binding = XyzSeriesBinding::xyz_traces(
+                        traces[0].name.clone(),
+                        traces[1].name.clone(),
+                        traces[2].name.clone(),
+                    );
+                    binding.label = format!("series {series}");
+                    binding.max_render_points = 1_000;
+                    binding.look = liveplot::data::trace_look::TraceLook::new(series);
+                    binding
+                })
+                .collect();
+        }
+        if let Some(scope) = scopes.get_mut(1) {
+            scope.name = "XY-time vector waterfall".to_string();
+            scope.scope_type = ScopeType::XYTimeScope;
+            scope.time_window = 2.0;
+            scope.x_axis.auto_fit = true;
+            scope.y_axis.auto_fit = true;
+            scope.z_axis.auto_fit = true;
+            scope.camera3d.yaw = 0.0;
+            scope.xyz_series = vec![XyzSeriesBinding {
+                x: Axis3DSource::Time,
+                y: Axis3DSource::Index,
+                z: Axis3DSource::Trace("waterfall".into()),
+                color: Color3DSource::Z,
+                label: "vector waterfall".to_string(),
+                ..Default::default()
+            }];
+            scope.enforce_xy_time_axis();
+        }
     }
     plot.liveplot_panel.update_data(&plot.traces_data);
 
@@ -124,7 +138,8 @@ fn spawn_feed(data: StressData) {
             }
 
             // Feed the waterfall as chunks too. Each element is an ordinary
-            // scalar trace; `at_elem` samples it on the rolling time grid.
+            // scalar trace; the XY-time row binds their declared vector group
+            // base and the scene builder samples them on the rolling time grid.
             for element in 0..WATERFALL_ELEMENTS {
                 let mut points = Vec::with_capacity(CHUNK_POINTS);
                 for i in 0..CHUNK_POINTS {
@@ -154,10 +169,10 @@ struct XyzStressApp {
 impl eframe::App for XyzStressApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         egui::CentralPanel::default().show(ui, |ui| {
-            ui.heading("XYZ stress — 50 × 3 traces, 1 kHz, chunks of 100");
+            ui.heading("3D stress — spatial XYZ plus fixed-time XY-time, 1 kHz chunks");
             ui.label(
                 "Drag to orbit, scroll to zoom, double-click to reset. \
-                 The colored waterfall is a rolling (x,t,z) vector surface.",
+                 The lower colored waterfall uses X as its fixed rolling time axis.",
             );
             self.plot.update_embedded(ui);
         });

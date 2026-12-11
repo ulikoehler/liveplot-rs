@@ -562,7 +562,7 @@ impl LivePlotPanel {
     /// Call this e.g. after a window resize to ensure all plots fill their bounds.
     pub fn fit_all_bounds(&mut self) {
         for scope in self.liveplot_panel.get_data_mut() {
-            if scope.scope_type == crate::data::scope::ScopeType::XYZScope {
+            if scope.scope_type.is_3d() {
                 scope.fit_xyz_view();
             } else {
                 scope.fit_bounds(&self.traces_data, false);
@@ -667,7 +667,7 @@ impl LivePlotPanel {
         data.traces.math_grid_resolution = data
             .scope_data
             .iter()
-            .filter(|scope| scope.scope_type == crate::data::scope::ScopeType::XYZScope)
+            .filter(|scope| scope.scope_type.is_3d())
             .filter(|scope| !scope.surface_resolution_auto)
             .map(|scope| scope.surface_resolution.clamp(2, 512))
             .max()

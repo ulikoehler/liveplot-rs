@@ -214,13 +214,29 @@ impl AxisSettings {
     }
 }
 
-/// Scope type: time-based or XY mode.
+/// Scope type: time-based, XY, spatial 3D, or 3D with a fixed time axis.
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
 pub enum ScopeType {
     TimeScope,
     XYScope,
-    /// Three-dimensional line/surface scope rendered by the CPU 3D renderer.
+    /// Three-dimensional spatial line/surface scope rendered by the CPU 3D renderer.
     XYZScope,
+    /// Three-dimensional scope whose horizontal/right-pointing X axis is the
+    /// shared time axis. Rows bind the two remaining spatial/value axes and
+    /// use the same renderer as [`ScopeType::XYZScope`].
+    XYTimeScope,
+}
+
+impl ScopeType {
+    /// Whether this scope is rendered through the 3D scene pipeline.
+    pub fn is_3d(self) -> bool {
+        matches!(self, Self::XYZScope | Self::XYTimeScope)
+    }
+
+    /// Whether this scope uses the fixed-time XY-time variant of the 3D scene.
+    pub fn is_xy_time(self) -> bool {
+        matches!(self, Self::XYTimeScope)
+    }
 }
 
 /// Position of the plot legend within the plot area.
@@ -423,6 +439,8 @@ impl Default for ScopeData {
     }
 }
 
+type XyzFitSceneBounds = (Option<([f64; 3], [f64; 3])>, Option<(f64, f64)>);
+
 impl ScopeData {
     pub fn remove_trace(&mut self, trace: &TraceRef) {
         self.trace_order.retain(|t| t != trace);
@@ -449,6 +467,46 @@ impl ScopeData {
         self.scene3d_cache = None;
     }
 
+    /// Enforce the fixed time axis of an XY-time scope. The right-pointing
+    /// horizontal X axis is shared by every row, matching the fixed time axis
+    /// behavior of ordinary time scopes. Users bind only Y/Z/color in this
+    /// mode; programmatic or migrated X bindings are normalized here.
+    pub fn enforce_xy_time_axis(&mut self) {
+        if self.scope_type != ScopeType::XYTimeScope {
+            return;
+        }
+        if !matches!(self.x_axis.axis_type, AxisType::Time(_)) {
+            self.x_axis.axis_type = AxisType::Time(TimeFormat::default());
+        }
+        let mut changed = false;
+        for series in &mut self.xyz_series {
+            if !matches!(series.x, crate::data::scene3d::Axis3DSource::Time) {
+                series.x = crate::data::scene3d::Axis3DSource::Time;
+                changed = true;
+            }
+        }
+        if changed {
+            self.scene3d_cache = None;
+        }
+    }
+
+    /// Clear the implicit fixed-time X cells when leaving XY-time mode.
+    /// In that mode `Time` is not a user-chosen X binding; keeping it after
+    /// switching to spatial XYZ would silently turn every row into a time
+    /// trajectory instead of restoring an editable spatial X cell.
+    pub fn clear_fixed_xy_time_row_axes(&mut self) {
+        let mut changed = false;
+        for series in &mut self.xyz_series {
+            if matches!(series.x, crate::data::scene3d::Axis3DSource::Time) {
+                series.x = crate::data::scene3d::Axis3DSource::None;
+                changed = true;
+            }
+        }
+        if changed {
+            self.scene3d_cache = None;
+        }
+    }
+
     /// Append traces that are not already members of this scope, respecting
     /// the scope type: XY scopes rebuild `xy_pairs` from `trace_order` so
     /// appended traces are paired consecutively.
@@ -469,11 +527,13 @@ impl ScopeData {
         }
         match self.scope_type {
             ScopeType::XYScope => self.rebuild_xy_pairs_from_trace_order(traces),
-            ScopeType::XYZScope => {
-                // Fill XYZ rows in spatial-column order (x, y, z), creating a
-                // new row when the existing rows are complete. Color remains
-                // optional/fixed and is assigned explicitly in the four-column
-                // XYZ grid rather than implicitly here.
+            ScopeType::XYZScope | ScopeType::XYTimeScope => {
+                // Fill XYZ rows in spatial-column order, creating a new row
+                // when the existing rows are complete. XY-time scopes reserve
+                // X for their fixed shared time axis, so automatic assignment
+                // starts at Y there. Color remains optional/fixed and is
+                // assigned explicitly in the four-column grid.
+                let fixed_time_x = self.scope_type == ScopeType::XYTimeScope;
                 for name in added_names {
                     if self
                         .xyz_series
@@ -484,7 +544,9 @@ impl ScopeData {
                     }
                     let mut placed = false;
                     for series in self.xyz_series.iter_mut() {
-                        if matches!(series.x, crate::data::scene3d::Axis3DSource::None) {
+                        if !fixed_time_x
+                            && matches!(series.x, crate::data::scene3d::Axis3DSource::None)
+                        {
                             series.x = crate::data::scene3d::Axis3DSource::Trace(name.clone());
                             placed = true;
                             break;
@@ -505,10 +567,16 @@ impl ScopeData {
                             look: TraceLook::new(self.xyz_series.len()),
                             ..Default::default()
                         };
-                        series.x = crate::data::scene3d::Axis3DSource::Trace(name);
+                        if fixed_time_x {
+                            series.x = crate::data::scene3d::Axis3DSource::Time;
+                            series.y = crate::data::scene3d::Axis3DSource::Trace(name);
+                        } else {
+                            series.x = crate::data::scene3d::Axis3DSource::Trace(name);
+                        }
                         self.xyz_series.push(series);
                     }
                 }
+                self.enforce_xy_time_axis();
                 self.scene3d_cache = None;
             }
             ScopeType::TimeScope => {}
@@ -718,7 +786,7 @@ impl ScopeData {
         // XYZ bounds are derived from the joined 3D scene by the XYZ renderer.
         // Running the 2D trace-wise fit here is both wasted CPU and a source of
         // normalization flicker because it does not understand axis bindings.
-        let is_xyz = self.scope_type == ScopeType::XYZScope;
+        let is_xyz = self.scope_type.is_3d();
 
         if self.x_axis.auto_fit && !is_xyz {
             let key = (total_pts, max_ts);
@@ -1004,11 +1072,17 @@ impl ScopeData {
     fn xyz_fit_scene_bounds(
         &self,
         traces: &TracesCollection,
-    ) -> (Option<([f64; 3], [f64; 3])>, Option<(f64, f64)>) {
+    ) -> XyzFitSceneBounds {
         if let Some((_, scene)) = &self.scene3d_cache {
             return (scene.bounds, scene.color_bounds);
         }
-        let scene = crate::data::scene3d::build_scene(&self.xyz_series, traces, self.paused);
+        let time_window = self.scope_type.is_xy_time().then_some(self.time_window);
+        let scene = crate::data::scene3d::build_scene_with_time_window(
+            &self.xyz_series,
+            traces,
+            self.paused,
+            time_window,
+        );
         (scene.bounds, scene.color_bounds)
     }
 
@@ -1024,6 +1098,27 @@ impl ScopeData {
             return Some((lo - pad, hi + pad));
         }
         None
+    }
+
+    /// Momentarily fit the fixed time axis of an XY-time scope to the full
+    /// unfiltered scene history. Unlike spatial XYZ fitting this must also
+    /// update `time_window`, because that value — not only the camera bounds —
+    /// defines how much time-history data the scene builder keeps.
+    pub fn fit_xy_time_axis_once(&mut self, traces: &TracesCollection) {
+        let scene = crate::data::scene3d::build_scene_with_time_window(
+            &self.xyz_series,
+            traces,
+            self.paused,
+            None,
+        );
+        let Some((mins, maxs)) = scene.bounds else {
+            return;
+        };
+        let Some(range) = Self::momentary_fit_range(mins[0], maxs[0]) else {
+            return;
+        };
+        self.x_axis.bounds = range;
+        self.time_window = (range.1 - range.0).max(1e-9);
     }
 
     /// Momentarily fit one XYZ spatial axis to the currently visible scene.
@@ -1069,6 +1164,9 @@ impl ScopeData {
         self.xyz_stable_bounds = None;
         self.xyz_stable_color_bounds = None;
         self.camera3d = Default::default();
+        if self.scope_type == ScopeType::XYTimeScope {
+            self.camera3d.yaw = 0.0;
+        }
     }
 
     pub fn get_drawn_points(
@@ -1131,10 +1229,19 @@ impl ScopeData {
                     }
                 }
             }
-            (ScopeType::XYZScope, _) => {
+            (ScopeType::XYZScope | ScopeType::XYTimeScope, true) => {
+                if self.scope_type == ScopeType::XYTimeScope {
+                    return vec!["Time".to_string()];
+                }
                 for series in &self.xyz_series {
-                    let src = if is_x { &series.x } else { &series.y };
-                    if let crate::data::scene3d::Axis3DSource::Trace(trace) = src {
+                    if let crate::data::scene3d::Axis3DSource::Trace(trace) = &series.x {
+                        push_name(trace);
+                    }
+                }
+            }
+            (ScopeType::XYZScope | ScopeType::XYTimeScope, false) => {
+                for series in &self.xyz_series {
+                    if let crate::data::scene3d::Axis3DSource::Trace(trace) = &series.y {
                         push_name(trace);
                     }
                 }
@@ -1199,6 +1306,7 @@ impl ScopeData {
                     ScopeType::TimeScope => "Time".to_string(),
                     ScopeType::XYScope => "X".to_string(),
                     ScopeType::XYZScope => "X".to_string(),
+                    ScopeType::XYTimeScope => "Time".to_string(),
                 })
             } else {
                 Some("Y".to_string())
@@ -1225,8 +1333,10 @@ mod tests {
             }
         }
 
-        let mut scope = ScopeData::default();
-        scope.scope_type = ScopeType::XYZScope;
+        let mut scope = ScopeData {
+            scope_type: ScopeType::XYZScope,
+            ..Default::default()
+        };
         scope.x_axis.auto_fit = false;
         scope.y_axis.auto_fit = false;
         scope.z_axis.auto_fit = false;
@@ -1245,5 +1355,63 @@ mod tests {
         assert_eq!(scope.y_axis.bounds, (10.0, 28.0));
         assert_eq!(scope.z_axis.bounds, (1.0, 10.0));
         assert_eq!(scope.color_axis.bounds, (100.0, 190.0));
+    }
+
+    #[test]
+    fn xy_time_momentary_fit_expands_time_window_to_full_history() {
+        let mut traces = TracesCollection::default();
+        let tr = traces.get_trace_or_new(&TraceRef::new("value"));
+        for i in 0..10 {
+            tr.live_push([i as f64, i as f64 * 2.0]);
+        }
+
+        let mut scope = ScopeData {
+            scope_type: ScopeType::XYTimeScope,
+            time_window: 1.0,
+            ..Default::default()
+        };
+        scope.xyz_series.push(XyzSeriesBinding {
+            x: crate::data::scene3d::Axis3DSource::Time,
+            y: crate::data::scene3d::Axis3DSource::Trace(TraceRef::new("value")),
+            z: crate::data::scene3d::Axis3DSource::Constant(0.0),
+            ..Default::default()
+        });
+
+        scope.fit_xy_time_axis_once(&traces);
+        assert_eq!(scope.x_axis.bounds, (0.0, 9.0));
+        assert_eq!(scope.time_window, 9.0);
+    }
+
+    #[test]
+    fn xy_time_scope_enforces_fixed_time_x_axis() {
+        let mut scope = ScopeData {
+            scope_type: ScopeType::XYTimeScope,
+            ..Default::default()
+        };
+        scope
+            .xyz_series
+            .push(XyzSeriesBinding::xyz_traces("x", "y", "z"));
+        scope.xyz_series.push(XyzSeriesBinding::default());
+
+        scope.enforce_xy_time_axis();
+        scope.x_axis.show_label = true;
+
+        assert!(matches!(scope.x_axis.axis_type, AxisType::Time(_)));
+        assert!(scope
+            .xyz_series
+            .iter()
+            .all(|series| matches!(series.x, crate::data::scene3d::Axis3DSource::Time)));
+        let traces = TracesCollection::default();
+        assert_eq!(
+            scope.axis_label_text(&traces, true).as_deref(),
+            Some("Time")
+        );
+
+        scope.scope_type = ScopeType::XYZScope;
+        scope.clear_fixed_xy_time_row_axes();
+        assert!(scope
+            .xyz_series
+            .iter()
+            .all(|series| matches!(series.x, crate::data::scene3d::Axis3DSource::None)));
     }
 }

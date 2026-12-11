@@ -846,6 +846,7 @@ impl From<&ScopeData> for ScopeStateSerde {
                 ScopeType::TimeScope => "time".to_string(),
                 ScopeType::XYScope => "xy".to_string(),
                 ScopeType::XYZScope => "xyz".to_string(),
+                ScopeType::XYTimeScope => "xy_time".to_string(),
             }),
             show_legend: s.show_legend,
             show_info_in_legend: s.show_info_in_legend,
@@ -903,11 +904,13 @@ impl ScopeStateSerde {
         scope.time_window = self.time_window;
         scope.scope_type = match self.scope_type.as_deref() {
             Some("xyz") => ScopeType::XYZScope,
+            Some("xy_time") | Some("xy-time") | Some("xytime") => ScopeType::XYTimeScope,
             Some("xy") => ScopeType::XYScope,
             Some("time") => ScopeType::TimeScope,
             _ if self.scope_is_xy => ScopeType::XYScope,
             _ => ScopeType::TimeScope,
         };
+        scope.enforce_xy_time_axis();
         scope.show_legend = self.show_legend;
         scope.show_info_in_legend = self.show_info_in_legend;
         scope.legend_position = self.legend_position;
@@ -1593,5 +1596,30 @@ mod tests {
         let restored = decoded.into_marker();
         assert_eq!(restored.point, Some([1.0, 2.0]));
         assert_eq!(restored.point3d, Some([1.0, 2.0, 3.0]));
+    }
+
+    #[test]
+    fn xy_time_scope_state_roundtrips() {
+        let mut scope = ScopeData::default();
+        scope.scope_type = ScopeType::XYTimeScope;
+        scope.time_window = 3.5;
+        scope
+            .xyz_series
+            .push(crate::data::scene3d::XyzSeriesBinding::default());
+        scope.enforce_xy_time_axis();
+
+        let serde_state = ScopeStateSerde::from(&scope);
+        let json = serde_json::to_string(&serde_state).unwrap();
+        assert!(json.contains("xy_time"));
+        let decoded: ScopeStateSerde = serde_json::from_str(&json).unwrap();
+
+        let mut restored = ScopeData::default();
+        decoded.apply_to(&mut restored);
+        assert_eq!(restored.scope_type, ScopeType::XYTimeScope);
+        assert_eq!(restored.time_window, 3.5);
+        assert!(matches!(
+            restored.xyz_series[0].x,
+            crate::data::scene3d::Axis3DSource::Time
+        ));
     }
 }

@@ -589,7 +589,7 @@ impl Panel for MeasurementPanel {
         for scope in data.scope_data.iter_mut() {
             let scope = &mut **scope;
             if let Some(point) = scope.clicked_point {
-                let clicked_point3d = (scope.scope_type == crate::data::scope::ScopeType::XYZScope)
+                let clicked_point3d = (scope.scope_type.is_3d())
                     .then_some(scope.clicked_point3d)
                     .flatten();
                 if self.last_clicked_point == Some(point)
@@ -614,7 +614,7 @@ impl Panel for MeasurementPanel {
                 }
                 if let Some(marker_idx) = self.selected_marker {
                     let catch = self.markers[marker_idx].catch_trace.clone();
-                    let point3d = (scope.scope_type == crate::data::scope::ScopeType::XYZScope)
+                    let point3d = (scope.scope_type.is_3d())
                         .then_some(scope.clicked_point3d)
                         .flatten();
                     let point = if point3d.is_some() {
@@ -665,7 +665,7 @@ impl Panel for MeasurementPanel {
                 };
                 let measurement = self.measurements.get_mut(target_idx).unwrap();
 
-                let point3d = (scope.scope_type == crate::data::scope::ScopeType::XYZScope)
+                let point3d = (scope.scope_type.is_3d())
                     .then_some(scope.clicked_point3d)
                     .flatten();
                 let point = if point3d.is_some() {
@@ -756,7 +756,7 @@ impl Panel for MeasurementPanel {
         scope: &crate::data::scope::ScopeData,
         _traces: &crate::data::traces::TracesCollection,
     ) {
-        if scope.scope_type == crate::data::scope::ScopeType::XYZScope {
+        if scope.scope_type.is_3d() {
             self.draw_xyz_overlays(plot_ui, scope);
             return;
         }

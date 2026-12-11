@@ -218,6 +218,19 @@ impl LiveplotPanel {
                         .or_default()
                         .push(s.z_axis.bounds);
                 }
+                ScopeType::XYTimeScope => {
+                    // X is the fixed time axis in this mode, not a spatial
+                    // math axis. Its range is already represented by the
+                    // global `t` axis collected above; only Y/Z are spatial.
+                    ranges
+                        .entry(GlobalAxis::Y)
+                        .or_default()
+                        .push(s.y_axis.bounds);
+                    ranges
+                        .entry(GlobalAxis::Z)
+                        .or_default()
+                        .push(s.z_axis.bounds);
+                }
                 ScopeType::TimeScope => {}
             }
         }
@@ -330,7 +343,10 @@ impl LiveplotPanel {
     /// scopes use their visible time range directly. Other scope types use
     /// the newest real data timestamp and their configured time window.
     fn time_view_bounds(scope: &crate::data::scope::ScopeData, latest: Option<f64>) -> (f64, f64) {
-        if scope.scope_type == ScopeType::TimeScope {
+        if matches!(
+            scope.scope_type,
+            ScopeType::TimeScope | ScopeType::XYTimeScope
+        ) {
             return scope.x_axis.bounds;
         }
         if let Some(latest) = latest {
@@ -464,6 +480,47 @@ impl LiveplotPanel {
                 }
             }
         }
+    }
+
+    /// Arrange all currently existing scope panes in one vertical linear layout.
+    /// This is primarily useful for examples and embedded applications that
+    /// preconfigure multiple independent scopes and want them visible at once
+    /// rather than grouped under the default tab container.
+    pub fn arrange_scopes_vertical(&mut self) {
+        let mut panes: Vec<(usize, TileId)> = self
+            .tree
+            .tiles
+            .iter()
+            .filter_map(|(id, tile)| match tile {
+                Tile::Pane(pane) => Some((pane.id(), *id)),
+                _ => None,
+            })
+            .collect();
+        panes.sort_by_key(|(scope_id, _)| *scope_id);
+        let pane_ids: Vec<TileId> = panes.into_iter().map(|(_, id)| id).collect();
+        if pane_ids.len() < 2 {
+            return;
+        }
+        // Reparenting a pane without removing its old container leaves an
+        // unreachable container behind that still claims to be the pane's
+        // parent (`egui_tiles` discovers parents by scanning all tiles). The
+        // flattened arrangement replaces every old layout container; only the
+        // pane tiles themselves are retained.
+        let container_ids: Vec<TileId> = self
+            .tree
+            .tiles
+            .iter()
+            .filter_map(|(id, tile)| matches!(tile, Tile::Container(_)).then_some(*id))
+            .collect();
+        for id in container_ids {
+            self.tree.tiles.remove(id);
+        }
+        let root = self
+            .tree
+            .tiles
+            .insert_container(Linear::new(LinearDir::Vertical, pane_ids));
+        self.tree.root = Some(root);
+        self.structure_changed = true;
     }
 
     pub fn add_scope(&mut self) -> usize {

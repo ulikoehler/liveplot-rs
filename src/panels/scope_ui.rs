@@ -488,7 +488,10 @@ impl ScopePanel {
         ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
             let response = ui.horizontal(|ui| {
                 ui.strong("X-Axis");
-                if self.data.scope_type == ScopeType::TimeScope {
+                if matches!(
+                    self.data.scope_type,
+                    ScopeType::TimeScope | ScopeType::XYTimeScope
+                ) {
                     ui.label("Time Window:");
                     let mut tw = self.data.time_window.max(1e-9);
                     if !self.time_slider_dragging {
@@ -518,7 +521,7 @@ impl ScopePanel {
                             x_range: Some(self.data.x_axis.bounds),
                             y_range: None,
                             scope_id: Some(self.data.id),
-                            scope_type: Some(ScopeType::TimeScope),
+                            scope_type: Some(self.data.scope_type),
                         });
                     }
 
@@ -568,7 +571,9 @@ impl ScopePanel {
                     .on_hover_text("Fit X to visible data")
                     .clicked()
                 {
-                    if self.data.scope_type == ScopeType::XYZScope {
+                    if self.data.scope_type.is_xy_time() {
+                        self.data.fit_xy_time_axis_once(traces);
+                    } else if self.data.scope_type.is_3d() {
                         self.data.fit_xyz_axis_once(traces, 0);
                     } else {
                         self.data.fit_x_bounds(traces, false);
@@ -632,7 +637,10 @@ impl ScopePanel {
                         && use_custom
                         && self.data.x_axis.name.is_none()
                     {
-                        self.data.x_axis.name = if self.data.scope_type == ScopeType::TimeScope {
+                        self.data.x_axis.name = if matches!(
+                            self.data.scope_type,
+                            ScopeType::TimeScope | ScopeType::XYTimeScope
+                        ) {
                             Some("Time".to_string())
                         } else {
                             Some("X".to_string())
@@ -766,7 +774,7 @@ impl ScopePanel {
                     .on_hover_text("Fit Y to visible data")
                     .clicked()
                 {
-                    if self.data.scope_type == ScopeType::XYZScope {
+                    if self.data.scope_type.is_3d() {
                         self.data.fit_xyz_axis_once(traces, 1);
                     } else {
                         self.data.fit_y_bounds(traces, false);
@@ -798,7 +806,7 @@ impl ScopePanel {
         // XYZ scopes use a third independent data axis. Keep the controls
         // compact: the renderer mirrors auto-fitted scene bounds into these
         // fields, so disabling auto-fit starts from the current range.
-        if self.data.scope_type == ScopeType::XYZScope {
+        if self.data.scope_type.is_3d() {
             ui.separator();
             ui.horizontal(|ui| {
                 let mut z_min_tmp = self.data.z_axis.bounds.0;
@@ -880,8 +888,8 @@ impl ScopePanel {
                     self.data.scene3d_cache = None;
                     ui.close();
                 }
-                if !self.data.surface_resolution_auto {
-                    if ui
+                if !self.data.surface_resolution_auto
+                    && ui
                         .add(
                             egui::DragValue::new(&mut self.data.surface_resolution)
                                 .range(8..=256)
@@ -889,9 +897,8 @@ impl ScopePanel {
                         )
                         .on_hover_text("Manual samples per axis for shared math surfaces")
                         .changed()
-                    {
-                        self.data.scene3d_cache = None;
-                    }
+                {
+                    self.data.scene3d_cache = None;
                 }
             });
         }
@@ -1037,7 +1044,7 @@ impl ScopePanel {
             .on_hover_text("Fit both axes to visible data")
             .clicked()
         {
-            if self.data.scope_type == ScopeType::XYZScope {
+            if self.data.scope_type.is_3d() {
                 self.data.fit_xyz_view();
             } else {
                 self.data.fit_bounds(traces, false);
@@ -1729,7 +1736,7 @@ impl ScopePanel {
         let plot_id = ui.make_persistent_id(format!("scope_plot_{}", self.data.name));
         self.data.plot_id = Some(plot_id);
 
-        if self.data.scope_type == ScopeType::XYZScope {
+        if self.data.scope_type.is_3d() {
             let event_ctrl = self.event_ctrl.clone();
             let output = crate::panels::scope3d_render::render_xyz_scope(
                 ui,
@@ -2589,7 +2596,7 @@ impl ScopePanel {
                         super::scope_settings_ui::DragItem::XyPair { x, y, look } => {
                             let members: Vec<_> =
                                 [x.clone(), y.clone()].into_iter().flatten().collect();
-                            if self.data.scope_type == ScopeType::XYZScope {
+                            if self.data.scope_type.is_3d() {
                                 for member in members.iter().cloned() {
                                     self.data.assign_new_traces(vec![member], traces);
                                 }
@@ -2614,11 +2621,9 @@ impl ScopePanel {
                             }
                         }
                         super::scope_settings_ui::DragItem::TraceGroup {
-                            base,
-                            elements,
-                            ..
+                            base, elements, ..
                         } => {
-                            if self.data.scope_type == ScopeType::XYZScope {
+                            if self.data.scope_type.is_3d() {
                                 // XYZ rows understand declared groups through
                                 // the vector registry. Keep the semantic base
                                 // name here so vector/matrix surface detection
@@ -2651,7 +2656,7 @@ impl ScopePanel {
                                     let look = TraceLook::default();
                                     self.data.xy_pairs.push((Some(trace.clone()), None, look));
                                 }
-                            } else if self.data.scope_type == ScopeType::XYZScope {
+                            } else if self.data.scope_type.is_3d() {
                                 // Use the same automatic XYZ row filling as external
                                 // trace assignment.
                                 self.data.assign_new_traces(vec![trace.clone()], traces);
@@ -2950,7 +2955,7 @@ impl ScopePanel {
     }
 
     pub fn fit_all(&mut self, traces: &TracesCollection) {
-        if self.data.scope_type == ScopeType::XYZScope {
+        if self.data.scope_type.is_3d() {
             self.data.fit_xyz_view();
         } else {
             self.data.fit_bounds(traces, false);
