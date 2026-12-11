@@ -55,7 +55,6 @@ eframe = { version = "0.38", features = ["wgpu"] }
 egui = { version = "0.38", features = ["default_fonts"] }
 egui_plot = "0.39"
 egui_tiles = { version = "0.19", optional = true }
-egui_dnd = "0.19"
 chrono = "0.4"
 rfd = "0.18"
 image = { version = "0.25", default-features = false, features = ["png"] }

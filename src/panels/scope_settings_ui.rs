@@ -10,7 +10,6 @@ use crate::icons::{
 };
 use eframe::egui;
 use egui::{Color32, Id, Ui};
-use egui_dnd::dnd;
 use egui_table::{HeaderRow as EgHeaderRow, Table, TableDelegate};
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
@@ -220,7 +219,6 @@ struct TraceListArgs<'a, S: Hash + std::fmt::Debug> {
     traces: &'a mut Vec<Option<TraceRef>>,
     empty_label: &'a str,
     preserve_slots: bool,
-    color_chooser: Option<Vec<&'a mut Color32>>,
     open_look_editor: Option<&'a mut usize>,
     selection: &'a mut TraceSelection,
     list_key: TraceListKey,
@@ -1282,102 +1280,6 @@ impl ScopeSettingsUiPanel {
         None
     }
 
-    /// After egui_dnd moved the dragged row to its drop index, pull the other
-    /// selected rows along so the whole group stays contiguous, preserving the
-    /// pre-drag relative order around the dragged item.
-    fn group_move(
-        list: &mut Vec<Option<TraceRef>>,
-        start: &[Option<TraceRef>],
-        dragged_idx: usize,
-        moved: &HashSet<TraceRef>,
-    ) {
-        let Some(dragged) = list.get(dragged_idx).and_then(|t| t.clone()) else {
-            return;
-        };
-        let orig_pos: HashMap<TraceRef, usize> = start
-            .iter()
-            .enumerate()
-            .filter_map(|(i, t)| t.as_ref().map(|t| (t.clone(), i)))
-            .collect();
-        let Some(drag_orig) = orig_pos.get(&dragged).copied() else {
-            return;
-        };
-        let mut before_part = Vec::new();
-        let mut after_part = Vec::new();
-        for t in start.iter().flatten() {
-            if t == &dragged || !moved.contains(t) {
-                continue;
-            }
-            if orig_pos[t] < drag_orig {
-                before_part.push(t.clone());
-            } else {
-                after_part.push(t.clone());
-            }
-        }
-        if before_part.is_empty() && after_part.is_empty() {
-            return;
-        }
-        let others: HashSet<&TraceRef> = before_part.iter().chain(after_part.iter()).collect();
-        list.retain(|t| t.as_ref().is_none_or(|t| !others.contains(t)));
-        let Some(idx) = list.iter().position(|t| t.as_ref() == Some(&dragged)) else {
-            return;
-        };
-        for (i, t) in after_part.into_iter().enumerate() {
-            list.insert(idx + 1 + i, Some(t));
-        }
-        for (i, t) in before_part.into_iter().enumerate() {
-            list.insert(idx + i, Some(t));
-        }
-    }
-
-    /// Same grouped-move for XY pair rows, matching items by member identity.
-    fn group_move_pairs(
-        list: &mut Vec<(Option<TraceRef>, Option<TraceRef>, TraceLook)>,
-        start: &[(Option<TraceRef>, Option<TraceRef>, TraceLook)],
-        dragged_idx: usize,
-        moved: &HashSet<TraceRef>,
-    ) {
-        let is_moved = |p: &(Option<TraceRef>, Option<TraceRef>, TraceLook)| {
-            p.0.as_ref().is_some_and(|t| moved.contains(t))
-                || p.1.as_ref().is_some_and(|t| moved.contains(t))
-        };
-        let pair_eq = |a: &(Option<TraceRef>, Option<TraceRef>, TraceLook),
-                       b: &(Option<TraceRef>, Option<TraceRef>, TraceLook)| {
-            a.0 == b.0 && a.1 == b.1
-        };
-        let Some(dragged) = list.get(dragged_idx).cloned() else {
-            return;
-        };
-        let Some(drag_orig) = start.iter().position(|p| pair_eq(p, &dragged)) else {
-            return;
-        };
-        let mut before_part = Vec::new();
-        let mut after_part = Vec::new();
-        for (i, p) in start.iter().enumerate() {
-            if pair_eq(p, &dragged) || !is_moved(p) {
-                continue;
-            }
-            if i < drag_orig {
-                before_part.push(p.clone());
-            } else {
-                after_part.push(p.clone());
-            }
-        }
-        if before_part.is_empty() && after_part.is_empty() {
-            return;
-        }
-        list.retain(|p| !(is_moved(p) && !pair_eq(p, &dragged)));
-        let Some(idx) = list.iter().position(|p| pair_eq(p, &dragged)) else {
-            return;
-        };
-        for (i, p) in after_part.into_iter().enumerate() {
-            list.insert(idx + 1 + i, p);
-        }
-        for (i, p) in before_part.into_iter().enumerate() {
-            list.insert(idx + i, p);
-        }
-    }
-
     /// Fill slot `idx` of a slotted list with the payload's first member trace,
     /// then spill remaining members into following empty slots or the list end.
     /// Moved members are removed from any other slot first (move semantics).
@@ -1408,6 +1310,45 @@ impl ScopeSettingsUiPanel {
         }
     }
 
+    /// Move all rows matching `is_moved` to the boundary of `target` while
+    /// preserving their pre-drag relative order. `before` is the row order from
+    /// before the frame; row indices in drop hit-testing refer to that order.
+    /// Rows not present in `before` (for example slots changed by clicks in the
+    /// same frame) are retained as non-moved rows.
+    fn reorder_grouped_rows<T: Clone>(
+        rows: &mut Vec<T>,
+        before: &[T],
+        target: usize,
+        insert_after: bool,
+        is_moved: impl Fn(&T) -> bool,
+    ) {
+        let moved_rows: Vec<T> = before.iter().filter(|row| is_moved(row)).cloned().collect();
+        if moved_rows.is_empty() {
+            return;
+        }
+        let insertion_base = target + usize::from(insert_after);
+        let removed_before = before
+            .iter()
+            .take(insertion_base)
+            .filter(|row| is_moved(row))
+            .count();
+        let mut reordered: Vec<T> = rows.iter().filter(|row| !is_moved(row)).cloned().collect();
+        let insert_at = insertion_base
+            .saturating_sub(removed_before)
+            .min(reordered.len());
+        for (offset, row) in moved_rows.into_iter().enumerate() {
+            reordered.insert((insert_at + offset).min(reordered.len()), row);
+        }
+        *rows = reordered;
+    }
+
+    /// Render a time-scope assignment list as a real `egui_table`.
+    ///
+    /// Row reordering is implemented on top of the table rather than through
+    /// `egui_dnd`: dragging a row creates the normal shared payload, and
+    /// releasing it over another row moves the dragged selection there. Drops
+    /// from other scopes or from the traces table still use empty rows and the
+    /// end drop slot, preserving the established move/copy semantics.
     fn render_trace_list<S: Hash + std::fmt::Debug>(
         ui: &mut Ui,
         args: TraceListArgs<'_, S>,
@@ -1421,8 +1362,7 @@ impl ScopeSettingsUiPanel {
             traces,
             empty_label,
             preserve_slots,
-            color_chooser,
-            open_look_editor,
+            mut open_look_editor,
             selection,
             list_key,
         } = args;
@@ -1431,314 +1371,336 @@ impl ScopeSettingsUiPanel {
         let mut pending_place: Option<(usize, DragPayload)> = None;
         let mut dropped_payload: Option<(usize, DragPayload)> = None;
         let mut sel_click: Option<(TraceRef, usize, egui::Modifiers)> = None;
-        // Payload this list itself is dragging (subset of `dragging_payload`
-        // which may also come from the traces table or another list).
-        let mut own_drag: Option<DragPayload> = None;
+        let mut open_editor_request: Option<usize> = None;
+        let mut reorder_request: Option<(usize, bool, DragPayload)> = None;
 
-        // We support dragging from two sources:
-        // - the main traces table (sets `global_dragging`)
-        // - a scope list itself (we populate `global_dragging` from ItemState::dragged)
-        let mut drag_active = global_dragging.is_some();
-        let mut dragging_payload: Option<DragPayload> = global_dragging.clone();
+        struct TimeTableDelegate<'a> {
+            rows: &'a mut Vec<Option<TraceRef>>,
+            before: &'a [Option<TraceRef>],
+            traces_collection: &'a mut TracesCollection,
+            selection: &'a mut TraceSelection,
+            global_dragging: &'a mut Option<DragPayload>,
+            origin_scope_id: Option<usize>,
+            empty_label: &'a str,
+            removed: &'a mut HashSet<TraceRef>,
+            pending_place: &'a mut Option<(usize, DragPayload)>,
+            dropped_payload: &'a mut Option<(usize, DragPayload)>,
+            sel_click: &'a mut Option<(TraceRef, usize, egui::Modifiers)>,
+            open_editor_request: &'a mut Option<usize>,
+            reorder_request: &'a mut Option<(usize, bool, DragPayload)>,
+        }
 
-        let mut color_chooser = color_chooser;
-        let mut open_look_editor = open_look_editor;
-        let start_order_key = Id::unique(("dnd_start_order", &id_salt));
+        impl TimeTableDelegate<'_> {
+            fn payload_for(&self, trace: &TraceRef) -> DragPayload {
+                let mut items: Vec<DragItem> = if self.selection.traces.contains(trace) {
+                    self.before
+                        .iter()
+                        .flatten()
+                        .filter(|candidate| self.selection.traces.contains(*candidate))
+                        .cloned()
+                        .map(DragItem::Trace)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                if items.is_empty() {
+                    items.push(DragItem::Trace(trace.clone()));
+                }
+                DragPayload {
+                    items,
+                    origin_scope_id: self.origin_scope_id,
+                }
+            }
+
+            fn begin_drag(&mut self, ui: &egui::Ui, trace: &TraceRef) {
+                let payload = self.payload_for(trace);
+                *self.global_dragging = Some(payload);
+                ui.output_mut(|o| o.cursor_icon = egui::CursorIcon::Grabbing);
+                ui.ctx().request_repaint();
+            }
+
+            fn maybe_reorder(&mut self, ui: &egui::Ui, row: usize, occupied: bool) {
+                if !occupied || self.reorder_request.is_some() {
+                    return;
+                }
+                let Some(payload) = self.global_dragging.clone() else {
+                    return;
+                };
+                if payload.origin_scope_id != self.origin_scope_id
+                    || !ui.input(|i| i.pointer.any_released())
+                {
+                    return;
+                }
+                let Some(pointer) = ui.ctx().pointer_latest_pos() else {
+                    return;
+                };
+                let rect = ui.max_rect();
+                if !rect.contains(pointer) {
+                    return;
+                }
+                let insert_after = pointer.y > rect.center().y;
+                *self.reorder_request = Some((row, insert_after, payload));
+            }
+        }
+
+        impl TableDelegate for TimeTableDelegate<'_> {
+            fn header_cell_ui(&mut self, ui: &mut egui::Ui, cell: &egui_table::HeaderCellInfo) {
+                let text = match cell.col_range.start {
+                    2 => "Trace",
+                    _ => "",
+                };
+                ui.add_space(4.0);
+                ui.strong(text);
+            }
+
+            fn is_row_selected(&self, row_nr: u64) -> bool {
+                self.rows
+                    .get(row_nr as usize)
+                    .and_then(|row| row.as_ref())
+                    .is_some_and(|trace| self.selection.traces.contains(trace))
+            }
+
+            fn cell_ui(&mut self, ui: &mut egui::Ui, cell: &egui_table::CellInfo) {
+                let row = cell.row_nr as usize;
+                let Some(slot) = self.rows.get(row).cloned() else {
+                    return;
+                };
+                self.maybe_reorder(ui, row, slot.is_some());
+                match (cell.col_nr, slot) {
+                    (0, Some(trace)) => {
+                        ui.centered_and_justified(|ui| {
+                            let resp = ui.add(
+                                egui::Label::new(ICON_DRAG_INDICATOR).sense(egui::Sense::drag()),
+                            );
+                            if resp.drag_started() || resp.dragged() {
+                                self.begin_drag(ui, &trace);
+                            }
+                        });
+                    }
+                    (1, Some(trace)) => {
+                        ui.centered_and_justified(|ui| {
+                            let mut color = self
+                                .traces_collection
+                                .get_trace(&trace)
+                                .map(|tr| tr.look.color)
+                                .unwrap_or(Color32::WHITE);
+                            if ui
+                                .color_edit_button_srgba(&mut color)
+                                .on_hover_text("Change color")
+                                .changed()
+                            {
+                                let targets: Vec<TraceRef> = if self.selection.traces.len() > 1
+                                    && self.selection.traces.contains(&trace)
+                                {
+                                    self.selection.traces.iter().cloned().collect()
+                                } else {
+                                    vec![trace.clone()]
+                                };
+                                for target in targets {
+                                    if let Some(tr) = self.traces_collection.get_trace_mut(&target)
+                                    {
+                                        tr.look.color = color;
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    (2, Some(trace)) => {
+                        let selected = self.selection.traces.contains(&trace);
+                        let text = if selected {
+                            egui::RichText::new(trace.0.clone()).strong()
+                        } else {
+                            egui::RichText::new(trace.0.clone())
+                        };
+                        let resp = ui
+                            .add(
+                                egui::Label::new(text)
+                                    .truncate()
+                                    .show_tooltip_when_elided(true)
+                                    .sense(egui::Sense::click_and_drag()),
+                            )
+                            .on_hover_text(trace_tooltip(self.traces_collection, &trace));
+                        if resp.hovered() {
+                            self.traces_collection.hover_trace = Some(vec![trace.clone()]);
+                        }
+                        if resp.drag_started() || resp.dragged() {
+                            self.begin_drag(ui, &trace);
+                        }
+                        if resp.clicked() {
+                            *self.sel_click = Some((trace, row, ui.input(|i| i.modifiers)));
+                        }
+                    }
+                    (2, None) => {
+                        let dragging = self.global_dragging.clone();
+                        if let Some(dropped) = ScopeSettingsUiPanel::render_drop_slot(
+                            ui,
+                            ("slot", row),
+                            dragging.as_ref(),
+                            dragging.is_some(),
+                            self.empty_label,
+                        ) {
+                            *self.pending_place = Some((row, dropped.clone()));
+                            *self.dropped_payload = Some((row, dropped));
+                            *self.global_dragging = None;
+                        }
+                    }
+                    (3, Some(_trace)) => {
+                        ui.centered_and_justified(|ui| {
+                            if ui
+                                .small_button(ICON_PALETTE.codepoint)
+                                .on_hover_text("Edit trace style")
+                                .clicked()
+                            {
+                                *self.open_editor_request = Some(row);
+                            }
+                        });
+                    }
+                    (4, Some(trace)) => {
+                        ui.centered_and_justified(|ui| {
+                            if ui
+                                .small_button(ICON_DELETE)
+                                .on_hover_text("Remove")
+                                .clicked()
+                            {
+                                let targets: Vec<TraceRef> = if self.selection.traces.len() > 1
+                                    && self.selection.traces.contains(&trace)
+                                {
+                                    self.selection.traces.iter().cloned().collect()
+                                } else {
+                                    vec![trace.clone()]
+                                };
+                                self.removed.extend(targets);
+                            }
+                        });
+                    }
+                    _ => {}
+                }
+            }
+
+            fn default_row_height(&self) -> f32 {
+                22.0
+            }
+        }
 
         ui.vertical(|ui| {
             ui.strong(title);
             ui.separator();
-
-            let dnd_id = Id::unique(("trace_list_dnd", &id_salt));
-            let dnd_resp = dnd(ui, dnd_id).show_custom_vec(traces, |ui, traces, iter| {
-                for (idx, tr) in traces.iter_mut().enumerate() {
-                    let is_draggable = tr.is_some();
-
-                    // Stable ID for actual traces; use (idx) for None placeholders.
-                    let row_id = match tr.as_ref() {
-                        Some(t) => Id::unique(("trace_list_row", &id_salt, t.0.clone())),
-                        None => Id::unique(("trace_list_row_none", &id_salt, idx)),
-                    };
-
-                    iter.next(ui, row_id, idx, is_draggable, |ui, item_handle| {
-                        item_handle.ui(ui, |ui, handle, state| {
-                            if state.dragged {
-                                if let Some(t) = tr.as_ref() {
-                                    // Dragging a selected row drags the whole
-                                    // selection (in list order); an unselected
-                                    // row drags alone.
-                                    let mut items: Vec<DragItem> = if selection.traces.contains(t) {
-                                        before
-                                            .iter()
-                                            .flatten()
-                                            .filter(|b| selection.traces.contains(*b))
-                                            .cloned()
-                                            .map(DragItem::Trace)
-                                            .collect()
-                                    } else {
-                                        Vec::new()
-                                    };
-                                    if items.is_empty() {
-                                        items.push(DragItem::Trace(t.clone()));
-                                    }
-                                    let p = DragPayload {
-                                        items,
-                                        origin_scope_id,
-                                    };
-                                    ui.ctx().data_mut(|d| {
-                                        if d.get_temp::<Vec<Option<TraceRef>>>(start_order_key)
-                                            .is_none()
-                                        {
-                                            d.insert_temp(start_order_key, before.clone());
-                                        }
-                                    });
-                                    own_drag = Some(p.clone());
-                                    dragging_payload = Some(p.clone());
-                                    *global_dragging = Some(p);
-                                    drag_active = true;
-                                }
-                            }
-
-                            match tr {
-                                Some(t) => {
-                                    let selected = selection.traces.contains(t);
-                                    let frame = egui::Frame::new()
-                                        .inner_margin(egui::Margin::symmetric(2, 0))
-                                        .corner_radius(egui::CornerRadius::same(3));
-                                    let frame = if selected {
-                                        frame.fill(
-                                            ui.visuals().selection.bg_fill.linear_multiply(0.35),
-                                        )
-                                    } else {
-                                        frame
-                                    };
-                                    frame.show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            handle.ui(ui, |ui| {
-                                                ui.label(ICON_DRAG_INDICATOR);
-                                            });
-
-                                            if let Some(colors) = color_chooser.as_mut() {
-                                                let cur = colors
-                                                    .get(idx)
-                                                    .map(|s| **s)
-                                                    .unwrap_or(Color32::WHITE);
-                                                let mut c = cur;
-                                                let resp = ui
-                                                    .color_edit_button_srgba(&mut c)
-                                                    .on_hover_text("Change color");
-                                                if resp.changed() {
-                                                    // Editing a selected row
-                                                    // recolors the whole
-                                                    // selection; an
-                                                    // unselected row edits
-                                                    // only itself.
-                                                    let targets: Vec<TraceRef> = if selection
-                                                        .traces
-                                                        .len()
-                                                        > 1
-                                                        && selection.traces.contains(t)
-                                                    {
-                                                        selection.traces.iter().cloned().collect()
-                                                    } else {
-                                                        vec![t.clone()]
-                                                    };
-                                                    // In-list rows go through
-                                                    // the slot colors (written
-                                                    // back to `look.color`
-                                                    // after render); all
-                                                    // targets are also written
-                                                    // directly so members of
-                                                    // other lists update.
-                                                    for (pos, bt) in before.iter().enumerate() {
-                                                        let Some(bt) = bt else {
-                                                            continue;
-                                                        };
-                                                        if !targets.contains(bt) {
-                                                            continue;
-                                                        }
-                                                        if let Some(s) = colors.get_mut(pos) {
-                                                            **s = c;
-                                                        }
-                                                        if let Some(tr) =
-                                                            traces_collection.get_trace_mut(bt)
-                                                        {
-                                                            tr.look.color = c;
-                                                        }
-                                                    }
-                                                    for tt in &targets {
-                                                        if let Some(tr) =
-                                                            traces_collection.get_trace_mut(tt)
-                                                        {
-                                                            tr.look.color = c;
-                                                        }
-                                                    }
-                                                }
-                                            }
-
-                                            let resp = ui
-                                                .add(
-                                                    egui::Label::new(t.0.clone())
-                                                        .truncate()
-                                                        .show_tooltip_when_elided(true)
-                                                        .sense(egui::Sense::click()),
-                                                )
-                                                .on_hover_text(trace_tooltip(traces_collection, t));
-                                            if resp.hovered() {
-                                                traces_collection.hover_trace =
-                                                    Some(vec![t.clone()]);
-                                            }
-                                            if resp.clicked() {
-                                                sel_click = Some((
-                                                    t.clone(),
-                                                    idx,
-                                                    ui.input(|i| i.modifiers),
-                                                ));
-                                            }
-
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    if ui
-                                                        .small_button(crate::icons::ICON_DELETE)
-                                                        .on_hover_text("Remove")
-                                                        .clicked()
-                                                    {
-                                                        // Removing a selected
-                                                        // row removes the whole
-                                                        // selection from this
-                                                        // list; an unselected
-                                                        // row removes only
-                                                        // itself.
-                                                        let targets: Vec<TraceRef> =
-                                                            if selection.traces.len() > 1
-                                                                && selection.traces.contains(t)
-                                                            {
-                                                                selection
-                                                                    .traces
-                                                                    .iter()
-                                                                    .cloned()
-                                                                    .collect()
-                                                            } else {
-                                                                vec![t.clone()]
-                                                            };
-                                                        removed.extend(targets);
-                                                    }
-                                                    if open_look_editor.is_some()
-                                                        && ui
-                                                            .small_button(ICON_PALETTE.codepoint)
-                                                            .on_hover_text("Edit trace style")
-                                                            .clicked()
-                                                    {
-                                                        if let Some(open_out) =
-                                                            open_look_editor.as_mut()
-                                                        {
-                                                            **open_out = idx;
-                                                        }
-                                                    }
-                                                },
-                                            );
-                                        });
-                                    });
-                                }
-                                None => {
-                                    let dragging = dragging_payload.as_ref();
-                                    if let Some(dropped) = Self::render_drop_slot(
-                                        ui,
-                                        ("slot", &id_salt, idx),
-                                        dragging,
-                                        drag_active,
-                                        empty_label,
-                                    ) {
-                                        pending_place = Some((idx, dropped.clone()));
-                                        dropped_payload = Some((idx, dropped.clone()));
-                                        *global_dragging = None;
-                                    }
-                                }
-                            }
-                        })
-                    });
-                }
-            });
-
-            if dnd_resp.is_dragging() {
-                ui.ctx().request_repaint();
-                drag_active = true;
-            } else {
-                ui.ctx()
-                    .data_mut(|d| d.remove::<Vec<Option<TraceRef>>>(start_order_key));
+            let row_count = traces.len();
+            {
+                let mut delegate = TimeTableDelegate {
+                    rows: traces,
+                    before: &before,
+                    traces_collection,
+                    selection,
+                    global_dragging,
+                    origin_scope_id,
+                    empty_label,
+                    removed: &mut removed,
+                    pending_place: &mut pending_place,
+                    dropped_payload: &mut dropped_payload,
+                    sel_click: &mut sel_click,
+                    open_editor_request: &mut open_editor_request,
+                    reorder_request: &mut reorder_request,
+                };
+                let columns = vec![
+                    egui_table::Column::new(22.0)
+                        .range(egui::Rangef::new(20.0, 26.0))
+                        .resizable(false),
+                    egui_table::Column::new(30.0)
+                        .range(egui::Rangef::new(28.0, 40.0))
+                        .resizable(false),
+                    egui_table::Column::new(180.0).range(egui::Rangef::new(90.0, 420.0)),
+                    egui_table::Column::new(28.0)
+                        .range(egui::Rangef::new(26.0, 34.0))
+                        .resizable(false),
+                    egui_table::Column::new(28.0)
+                        .range(egui::Rangef::new(26.0, 34.0))
+                        .resizable(false),
+                ];
+                let content_h = 24.0 + row_count as f32 * 22.0 + 4.0;
+                let table_h = content_h.clamp(48.0, 280.0);
+                let width = ui.available_width();
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(width, table_h), egui::Sense::hover());
+                let mut table_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(rect)
+                        .layout(egui::Layout::left_to_right(egui::Align::Min)),
+                );
+                table_ui.style_mut().interaction.selectable_labels = false;
+                Table::new()
+                    .id_salt(("time_assignment_table", &id_salt))
+                    .auto_size_mode(egui_table::AutoSizeMode::OnParentResize)
+                    .num_rows(row_count as u64)
+                    .columns(columns)
+                    .headers(vec![EgHeaderRow::new(24.0)])
+                    .show(&mut table_ui, &mut delegate);
             }
 
-            // Grouped in-list reorder: pull the other selected rows along once
-            // the drag finishes (slot drops handle placement themselves).
-            if pending_place.is_none() {
-                if let Some(update) = dnd_resp.final_update() {
-                    if let Some(p) = &own_drag {
-                        if p.items.len() > 1 {
-                            let start = ui
-                                .ctx()
-                                .data_mut(|d| d.get_temp::<Vec<Option<TraceRef>>>(start_order_key))
-                                .unwrap_or_else(|| before.clone());
-                            let moved: HashSet<TraceRef> = p.trace_refs().into_iter().collect();
-                            Self::group_move(traces, &start, update.to, &moved);
-                        }
-                    }
-                }
-            }
-
-            // Ctrl/Shift-aware selection clicks collected in the rows are
-            // resolved here where the full list order is available.
-            if let Some((t, idx, mods)) = sel_click {
-                if mods.shift {
-                    let ordered: Vec<TraceRef> = traces.iter().flatten().cloned().collect();
-                    selection.select_range(list_key, &t, &ordered, mods.command);
-                } else if mods.command {
-                    selection.toggle(list_key, t);
-                } else {
-                    selection.click(list_key, t);
-                    // Preserve the existing plain-click behavior of opening the
-                    // trace look editor.
-                    if let Some(open_out) = open_look_editor.as_mut() {
-                        **open_out = idx;
-                    }
-                }
-            }
-
-            let dragging = dragging_payload.as_ref();
-            if let Some(t) = Self::render_drop_slot(
+            let dragging = global_dragging.clone();
+            if let Some(payload) = Self::render_drop_slot(
                 ui,
                 ("drop_end", &id_salt),
-                dragging,
-                drag_active,
+                dragging.as_ref(),
+                dragging.is_some(),
                 empty_label,
             ) {
                 let idx = traces.len();
-                dropped_payload = Some((idx, t.clone()));
+                dropped_payload = Some((idx, payload.clone()));
                 *global_dragging = None;
-
-                let flat = t.trace_refs();
-                for x in traces.iter_mut() {
-                    if flat.iter().any(|f| x.as_ref() == Some(f)) {
-                        *x = None;
-                    }
-                }
-                for tref in flat {
-                    traces.push(Some(tref));
-                }
+                pending_place = Some((idx, payload));
             }
         });
 
+        if let Some((target, insert_after, payload)) = reorder_request {
+            let moved: HashSet<TraceRef> = payload.trace_refs().into_iter().collect();
+            let moved_in_order: Vec<TraceRef> = before
+                .iter()
+                .flatten()
+                .filter(|trace| moved.contains(*trace))
+                .cloned()
+                .collect();
+            if !moved_in_order.is_empty() {
+                Self::reorder_grouped_rows(traces, &before, target, insert_after, |slot| {
+                    slot.as_ref().is_some_and(|trace| moved.contains(trace))
+                });
+            }
+            *global_dragging = None;
+        }
+
+        if let Some(idx) = open_editor_request {
+            if let Some(open_out) = open_look_editor.as_mut() {
+                **open_out = idx;
+            }
+        }
+
+        // Ctrl/Shift-aware selection clicks collected in the rows are resolved
+        // here where the full list order is available.
+        if let Some((trace, idx, mods)) = sel_click {
+            if mods.shift {
+                let ordered: Vec<TraceRef> = traces.iter().flatten().cloned().collect();
+                selection.select_range(list_key, &trace, &ordered, mods.command);
+            } else if mods.command {
+                selection.toggle(list_key, trace);
+            } else {
+                selection.click(list_key, trace);
+                // Preserve the existing plain-click behavior of opening the
+                // trace look editor.
+                if let Some(open_out) = open_look_editor.as_mut() {
+                    **open_out = idx;
+                }
+            }
+        }
+
         if !removed.is_empty() {
             if preserve_slots {
-                for t in traces.iter_mut() {
-                    if let Some(existing) = t.as_ref() {
-                        if removed.contains(existing) {
-                            *t = None;
-                        }
+                for slot in traces.iter_mut() {
+                    if slot.as_ref().is_some_and(|trace| removed.contains(trace)) {
+                        *slot = None;
                     }
                 }
             } else {
-                traces.retain(|t| t.as_ref().is_none_or(|t| !removed.contains(t)));
+                traces.retain(|slot| slot.as_ref().is_none_or(|trace| !removed.contains(trace)));
             }
         }
 
@@ -1749,12 +1711,6 @@ impl ScopeSettingsUiPanel {
         // A completed drop releases the multi-selection.
         if dropped_payload.is_some() {
             selection.clear();
-        }
-
-        if drag_active {
-            if let Some(p) = dragging_payload {
-                *global_dragging = Some(p);
-            }
         }
 
         (*traces != before, dropped_payload)
@@ -1875,9 +1831,13 @@ impl ScopeSettingsUiPanel {
         }
     }
 
-    /// Render one merged row-per-pair list for XY scopes.  Reordering moves
-    /// whole pairs (X, Y and the pair look travel together); Ctrl/Shift
-    /// selection and multi-drag operate on pairs.
+    /// Render one row-per-pair XY assignment table.
+    ///
+    /// As in the time-scope table, reordering is layered onto `egui_table`:
+    /// dragging a row creates a whole-pair payload and releasing it over
+    /// another row moves the dragged pair selection there. X/Y drop behavior,
+    /// alternating pair formation, cross-scope moves and multi-selection are
+    /// unchanged because they still flow through `apply_pair_drop`.
     #[allow(clippy::too_many_arguments)]
     fn render_pair_list<S: Hash + std::fmt::Debug>(
         ui: &mut Ui,
@@ -1895,408 +1855,310 @@ impl ScopeSettingsUiPanel {
             .iter()
             .map(|(x, y, _)| (x.clone(), y.clone()))
             .collect();
+        let pairs_snapshot = pairs.clone();
         let mut pending_drop: Option<(usize, PairCell, DragPayload)> = None;
         let mut dropped_payload: Option<(usize, DragPayload)> = None;
         let mut sel_click: Option<(usize, TraceRef, egui::Modifiers)> = None;
-        let mut own_drag: Option<DragPayload> = None;
-        // Bulk cell clears collected from multi-selected rows (applied
-        // after the dnd pass, like `removed` in render_trace_list).
+        let mut open_editor_request: Option<usize> = None;
         let mut removed_x: HashSet<TraceRef> = HashSet::new();
         let mut removed_y: HashSet<TraceRef> = HashSet::new();
+        let mut reorder_request: Option<(usize, bool, DragPayload)> = None;
 
-        let mut drag_active = global_dragging.is_some();
-        let mut dragging_payload: Option<DragPayload> = global_dragging.clone();
-        let start_order_key = Id::unique(("dnd_start_order_pairs", &id_salt));
+        struct PairTableDelegate<'a> {
+            scope_id: usize,
+            pairs: &'a mut Vec<(Option<TraceRef>, Option<TraceRef>, TraceLook)>,
+            snapshot: &'a [(Option<TraceRef>, Option<TraceRef>, TraceLook)],
+            traces_collection: &'a mut TracesCollection,
+            selection: &'a mut TraceSelection,
+            global_dragging: &'a mut Option<DragPayload>,
+            pending_drop: &'a mut Option<(usize, PairCell, DragPayload)>,
+            dropped_payload: &'a mut Option<(usize, DragPayload)>,
+            sel_click: &'a mut Option<(usize, TraceRef, egui::Modifiers)>,
+            open_editor_request: &'a mut Option<usize>,
+            removed_x: &'a mut HashSet<TraceRef>,
+            removed_y: &'a mut HashSet<TraceRef>,
+            reorder_request: &'a mut Option<(usize, bool, DragPayload)>,
+        }
 
-        let pairs_snapshot = pairs.clone();
+        impl PairTableDelegate<'_> {
+            fn pair_selected(&self, row: usize) -> bool {
+                self.pairs.get(row).is_some_and(|(x, y, _)| {
+                    x.as_ref()
+                        .is_some_and(|t| self.selection.traces.contains(t))
+                        || y.as_ref()
+                            .is_some_and(|t| self.selection.traces.contains(t))
+                })
+            }
 
-        // Pin the list width: rows are sized from `available_width`, so without
-        // a fixed bound any slight overflow grows the panel, which grows
-        // `available_width` again — an unbounded feedback loop.  `list_width`
-        // comes from the caller's cached (monotonically shrinking) width.
+            fn payload_for(&self, row: usize) -> Option<DragPayload> {
+                let (x, y, look) = self.pairs.get(row)?.clone();
+                if x.is_none() && y.is_none() {
+                    return None;
+                }
+                let mut items: Vec<DragItem> = if self.pair_selected(row) {
+                    self.snapshot
+                        .iter()
+                        .filter(|(px, py, _)| {
+                            px.as_ref()
+                                .is_some_and(|t| self.selection.traces.contains(t))
+                                || py
+                                    .as_ref()
+                                    .is_some_and(|t| self.selection.traces.contains(t))
+                        })
+                        .map(|(px, py, look)| DragItem::XyPair {
+                            x: px.clone(),
+                            y: py.clone(),
+                            look: look.clone(),
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                if items.is_empty() {
+                    items.push(DragItem::XyPair { x, y, look });
+                }
+                Some(DragPayload {
+                    items,
+                    origin_scope_id: Some(self.scope_id),
+                })
+            }
+
+            fn begin_drag(&mut self, ui: &egui::Ui, row: usize) {
+                if let Some(payload) = self.payload_for(row) {
+                    *self.global_dragging = Some(payload);
+                    ui.output_mut(|o| o.cursor_icon = egui::CursorIcon::Grabbing);
+                    ui.ctx().request_repaint();
+                }
+            }
+
+            fn maybe_reorder(&mut self, ui: &egui::Ui, row: usize) {
+                if self.reorder_request.is_some() {
+                    return;
+                }
+                let Some(payload) = self.global_dragging.clone() else {
+                    return;
+                };
+                if payload.origin_scope_id != Some(self.scope_id)
+                    || !ui.input(|i| i.pointer.any_released())
+                {
+                    return;
+                }
+                let Some(pointer) = ui.ctx().pointer_latest_pos() else {
+                    return;
+                };
+                let rect = ui.max_rect();
+                if rect.contains(pointer) {
+                    let insert_after = pointer.y > rect.center().y;
+                    *self.reorder_request = Some((row, insert_after, payload));
+                }
+            }
+
+            #[allow(clippy::too_many_arguments)]
+            fn member_cell(&mut self, ui: &mut egui::Ui, row: usize, cell: PairCell) {
+                let member = match cell {
+                    PairCell::X => self.pairs[row].0.clone(),
+                    PairCell::Y => self.pairs[row].1.clone(),
+                };
+                match member {
+                    Some(trace) => {
+                        let mut clear_member = false;
+                        ui.horizontal(|ui| {
+                            let resp = ui
+                                .add(
+                                    egui::Label::new(trace.0.clone())
+                                        .truncate()
+                                        .show_tooltip_when_elided(true)
+                                        .sense(egui::Sense::click()),
+                                )
+                                .on_hover_text(trace_tooltip(self.traces_collection, &trace));
+                            if resp.hovered() {
+                                self.traces_collection.hover_trace = Some(vec![trace.clone()]);
+                            }
+                            if resp.clicked() {
+                                *self.sel_click =
+                                    Some((row, trace.clone(), ui.input(|i| i.modifiers)));
+                            }
+                            if ui
+                                .small_button(ICON_DELETE)
+                                .on_hover_text(match cell {
+                                    PairCell::X => "Remove X",
+                                    PairCell::Y => "Remove Y",
+                                })
+                                .clicked()
+                            {
+                                if self.selection.traces.len() > 1
+                                    && self.selection.traces.contains(&trace)
+                                {
+                                    match cell {
+                                        PairCell::X => self
+                                            .removed_x
+                                            .extend(self.selection.traces.iter().cloned()),
+                                        PairCell::Y => self
+                                            .removed_y
+                                            .extend(self.selection.traces.iter().cloned()),
+                                    }
+                                } else {
+                                    clear_member = true;
+                                }
+                            }
+                        });
+                        if clear_member {
+                            match cell {
+                                PairCell::X => self.pairs[row].0 = None,
+                                PairCell::Y => self.pairs[row].1 = None,
+                            }
+                        }
+                    }
+                    None => {
+                        let dragging = self.global_dragging.clone();
+                        let (salt, label) = match cell {
+                            PairCell::X => ("pair_slot_x", "Drop X here"),
+                            PairCell::Y => ("pair_slot_y", "Drop Y here"),
+                        };
+                        if let Some(dropped) = ScopeSettingsUiPanel::render_drop_slot(
+                            ui,
+                            (salt, self.scope_id, row),
+                            dragging.as_ref(),
+                            dragging.is_some(),
+                            label,
+                        ) {
+                            *self.pending_drop = Some((row, cell, dropped.clone()));
+                            *self.dropped_payload = Some((row, dropped));
+                            *self.global_dragging = None;
+                        }
+                    }
+                }
+            }
+        }
+
+        impl TableDelegate for PairTableDelegate<'_> {
+            fn header_cell_ui(&mut self, ui: &mut egui::Ui, cell: &egui_table::HeaderCellInfo) {
+                let text = match cell.col_range.start {
+                    3 => "X",
+                    4 => "Y",
+                    _ => "",
+                };
+                if cell.col_range.start >= 3 {
+                    ui.centered_and_justified(|ui| {
+                        ui.strong(text);
+                    });
+                }
+            }
+
+            fn is_row_selected(&self, row_nr: u64) -> bool {
+                self.pair_selected(row_nr as usize)
+            }
+
+            fn cell_ui(&mut self, ui: &mut egui::Ui, cell: &egui_table::CellInfo) {
+                let row = cell.row_nr as usize;
+                if row >= self.pairs.len() {
+                    return;
+                }
+                self.maybe_reorder(ui, row);
+                match cell.col_nr {
+                    0 => {
+                        ui.centered_and_justified(|ui| {
+                            let resp = ui.add(
+                                egui::Label::new(ICON_DRAG_INDICATOR).sense(egui::Sense::drag()),
+                            );
+                            if resp.drag_started() || resp.dragged() {
+                                self.begin_drag(ui, row);
+                            }
+                        });
+                    }
+                    1 => {
+                        ui.centered_and_justified(|ui| {
+                            let pair = &mut self.pairs[row];
+                            ui.color_edit_button_srgba(&mut pair.2.color)
+                                .on_hover_text("Change pair color");
+                        });
+                    }
+                    2 => {
+                        ui.centered_and_justified(|ui| {
+                            if ui
+                                .small_button(ICON_PALETTE.codepoint)
+                                .on_hover_text("Edit pair style")
+                                .clicked()
+                            {
+                                *self.open_editor_request = Some(row);
+                            }
+                        });
+                    }
+                    3 => {
+                        self.member_cell(ui, row, PairCell::X);
+                    }
+                    4 => {
+                        self.member_cell(ui, row, PairCell::Y);
+                    }
+                    _ => {}
+                }
+            }
+
+            fn default_row_height(&self) -> f32 {
+                22.0
+            }
+        }
+
         let target_w = list_width.min(ui.available_width());
         ui.allocate_ui(egui::vec2(target_w, 0.0), |ui| {
             ui.set_width(target_w);
             ui.vertical(|ui| {
-                // Header
-                let chrome_w = 20.0 + 24.0 + 18.0 + 6.0 * ui.spacing().item_spacing.x + 8.0; // handle + color + palette + spacing/margins
-                let cell_w = ((ui.available_width() - chrome_w) / 2.0).max(60.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(chrome_w);
-                    ui.allocate_ui(egui::vec2(cell_w, 14.0), |ui| {
-                        ui.centered_and_justified(|ui| {
-                            ui.strong("X");
-                        });
-                    });
-                    ui.allocate_ui(egui::vec2(cell_w, 14.0), |ui| {
-                        ui.centered_and_justified(|ui| {
-                            ui.strong("Y");
-                        });
-                    });
-                });
-                ui.separator();
-
-                let dnd_id = Id::unique(("pair_list_dnd", &id_salt));
-                let dnd_resp = dnd(ui, dnd_id).show_custom(|ui, iter| {
-                    for (idx, (x, y, look)) in pairs.iter_mut().enumerate() {
-                        let is_draggable = x.is_some() || y.is_some();
-                        let row_id = Id::unique((
-                            "pair_row",
-                            &id_salt,
-                            x.as_ref().map(|t| t.0.clone()),
-                            y.as_ref().map(|t| t.0.clone()),
-                            idx,
-                        ));
-
-                        iter.next(ui, row_id, idx, is_draggable, |ui, item_handle| {
-                            item_handle.ui(ui, |ui, handle, state| {
-                                if state.dragged && is_draggable {
-                                    let this_selected = x
-                                        .as_ref()
-                                        .is_some_and(|t| selection.traces.contains(t))
-                                        || y.as_ref().is_some_and(|t| selection.traces.contains(t));
-                                    let mut items: Vec<DragItem> = if this_selected {
-                                        pairs_snapshot
-                                            .iter()
-                                            .filter(|(px, py, _)| {
-                                                px.as_ref()
-                                                    .is_some_and(|t| selection.traces.contains(t))
-                                                    || py.as_ref().is_some_and(|t| {
-                                                        selection.traces.contains(t)
-                                                    })
-                                            })
-                                            .map(|(px, py, l)| DragItem::XyPair {
-                                                x: px.clone(),
-                                                y: py.clone(),
-                                                look: l.clone(),
-                                            })
-                                            .collect()
-                                    } else {
-                                        Vec::new()
-                                    };
-                                    if items.is_empty() {
-                                        items.push(DragItem::XyPair {
-                                            x: x.clone(),
-                                            y: y.clone(),
-                                            look: look.clone(),
-                                        });
-                                    }
-                                    let p = DragPayload {
-                                        items,
-                                        origin_scope_id: Some(origin_scope_id),
-                                    };
-                                    ui.ctx().data_mut(|d| {
-                                        if d.get_temp::<Vec<(
-                                        Option<TraceRef>,
-                                        Option<TraceRef>,
-                                        TraceLook,
-                                    )>>(start_order_key)
-                                    .is_none()
-                                    {
-                                        d.insert_temp(start_order_key, pairs_snapshot.clone());
-                                    }
-                                    });
-                                    own_drag = Some(p.clone());
-                                    dragging_payload = Some(p.clone());
-                                    *global_dragging = Some(p);
-                                    drag_active = true;
-                                }
-
-                                let pair_selected =
-                                    x.as_ref().is_some_and(|t| selection.traces.contains(t))
-                                        || y.as_ref().is_some_and(|t| selection.traces.contains(t));
-                                let frame = egui::Frame::new()
-                                    .inner_margin(egui::Margin::symmetric(2, 0))
-                                    .corner_radius(egui::CornerRadius::same(3));
-                                let frame = if pair_selected {
-                                    frame.fill(ui.visuals().selection.bg_fill.linear_multiply(0.35))
-                                } else {
-                                    frame
-                                };
-                                frame.show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        handle.ui(ui, |ui| {
-                                            ui.label(ICON_DRAG_INDICATOR);
-                                        });
-
-                                        ui.color_edit_button_srgba(&mut look.color)
-                                            .on_hover_text("Change pair color");
-                                        if ui
-                                            .small_button(ICON_PALETTE.codepoint)
-                                            .on_hover_text("Edit pair style")
-                                            .clicked()
-                                        {
-                                            *open_pair_editor = idx;
-                                        }
-
-                                        // X cell
-                                        ui.allocate_ui(egui::vec2(cell_w, 18.0), |ui| {
-                                            ui.with_layout(
-                                                egui::Layout::left_to_right(egui::Align::Center),
-                                                |ui| match x {
-                                                    Some(t) => {
-                                                        let resp = ui
-                                                            .add(
-                                                                egui::Label::new(t.0.clone())
-                                                                    .truncate()
-                                                                    .show_tooltip_when_elided(true)
-                                                                    .sense(egui::Sense::click()),
-                                                            )
-                                                            .on_hover_text(trace_tooltip(
-                                                                traces_collection,
-                                                                t,
-                                                            ));
-                                                        if resp.hovered() {
-                                                            traces_collection.hover_trace =
-                                                                Some(vec![t.clone()]);
-                                                        }
-                                                        if resp.clicked() {
-                                                            sel_click = Some((
-                                                                idx,
-                                                                t.clone(),
-                                                                ui.input(|i| i.modifiers),
-                                                            ));
-                                                        }
-                                                        if ui
-                                                            .small_button(ICON_DELETE)
-                                                            .on_hover_text("Remove X")
-                                                            .clicked()
-                                                        {
-                                                            // Multi-select: clear the
-                                                            // X cell of every pair whose
-                                                            // X is selected.
-                                                            if selection.traces.len() > 1
-                                                                && selection.traces.contains(t)
-                                                            {
-                                                                removed_x.extend(
-                                                                    selection
-                                                                        .traces
-                                                                        .iter()
-                                                                        .cloned(),
-                                                                );
-                                                            } else {
-                                                                *x = None;
-                                                            }
-                                                        }
-                                                    }
-                                                    None => {
-                                                        if let Some(dropped) =
-                                                            Self::render_drop_slot(
-                                                                ui,
-                                                                ("pair_slot_x", &id_salt, idx),
-                                                                dragging_payload.as_ref(),
-                                                                drag_active,
-                                                                "Drop X here",
-                                                            )
-                                                        {
-                                                            pending_drop = Some((
-                                                                idx,
-                                                                PairCell::X,
-                                                                dropped.clone(),
-                                                            ));
-                                                            dropped_payload =
-                                                                Some((idx, dropped.clone()));
-                                                            *global_dragging = None;
-                                                        }
-                                                    }
-                                                },
-                                            );
-                                        });
-
-                                        // Y cell
-                                        ui.allocate_ui(egui::vec2(cell_w, 18.0), |ui| {
-                                            ui.with_layout(
-                                                egui::Layout::left_to_right(egui::Align::Center),
-                                                |ui| match y {
-                                                    Some(t) => {
-                                                        let resp = ui
-                                                            .add(
-                                                                egui::Label::new(t.0.clone())
-                                                                    .truncate()
-                                                                    .show_tooltip_when_elided(true)
-                                                                    .sense(egui::Sense::click()),
-                                                            )
-                                                            .on_hover_text(trace_tooltip(
-                                                                traces_collection,
-                                                                t,
-                                                            ));
-                                                        if resp.hovered() {
-                                                            traces_collection.hover_trace =
-                                                                Some(vec![t.clone()]);
-                                                        }
-                                                        if resp.clicked() {
-                                                            sel_click = Some((
-                                                                idx,
-                                                                t.clone(),
-                                                                ui.input(|i| i.modifiers),
-                                                            ));
-                                                        }
-                                                        if ui
-                                                            .small_button(ICON_DELETE)
-                                                            .on_hover_text("Remove Y")
-                                                            .clicked()
-                                                        {
-                                                            if selection.traces.len() > 1
-                                                                && selection.traces.contains(t)
-                                                            {
-                                                                removed_y.extend(
-                                                                    selection
-                                                                        .traces
-                                                                        .iter()
-                                                                        .cloned(),
-                                                                );
-                                                            } else {
-                                                                *y = None;
-                                                            }
-                                                        }
-                                                    }
-                                                    None => {
-                                                        if let Some(dropped) =
-                                                            Self::render_drop_slot(
-                                                                ui,
-                                                                ("pair_slot_y", &id_salt, idx),
-                                                                dragging_payload.as_ref(),
-                                                                drag_active,
-                                                                "Drop Y here",
-                                                            )
-                                                        {
-                                                            pending_drop = Some((
-                                                                idx,
-                                                                PairCell::Y,
-                                                                dropped.clone(),
-                                                            ));
-                                                            dropped_payload =
-                                                                Some((idx, dropped.clone()));
-                                                            *global_dragging = None;
-                                                        }
-                                                    }
-                                                },
-                                            );
-                                        });
-                                    });
-                                });
-                            })
-                        });
-                    }
-                });
-                // Keep sibling columns in sync while reordering and on drop.
-                dnd_resp.update_vec(pairs);
-
-                if dnd_resp.is_dragging() {
-                    ui.ctx().request_repaint();
-                    drag_active = true;
-                } else {
-                    ui.ctx().data_mut(|d| {
-                        d.remove::<Vec<(Option<TraceRef>, Option<TraceRef>, TraceLook)>>(
-                            start_order_key,
-                        )
-                    });
+                let row_count = pairs.len();
+                {
+                    let mut delegate = PairTableDelegate {
+                        scope_id: origin_scope_id,
+                        pairs,
+                        snapshot: &pairs_snapshot,
+                        traces_collection,
+                        selection,
+                        global_dragging,
+                        pending_drop: &mut pending_drop,
+                        dropped_payload: &mut dropped_payload,
+                        sel_click: &mut sel_click,
+                        open_editor_request: &mut open_editor_request,
+                        removed_x: &mut removed_x,
+                        removed_y: &mut removed_y,
+                        reorder_request: &mut reorder_request,
+                    };
+                    let columns = vec![
+                        egui_table::Column::new(22.0)
+                            .range(egui::Rangef::new(20.0, 26.0))
+                            .resizable(false),
+                        egui_table::Column::new(30.0)
+                            .range(egui::Rangef::new(28.0, 40.0))
+                            .resizable(false),
+                        egui_table::Column::new(28.0)
+                            .range(egui::Rangef::new(26.0, 34.0))
+                            .resizable(false),
+                        egui_table::Column::new(120.0).range(egui::Rangef::new(62.0, 280.0)),
+                        egui_table::Column::new(120.0).range(egui::Rangef::new(62.0, 280.0)),
+                    ];
+                    let content_h = 24.0 + row_count as f32 * 22.0 + 4.0;
+                    let table_h = content_h.clamp(48.0, 280.0);
+                    let width = ui.available_width();
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(width, table_h), egui::Sense::hover());
+                    let mut table_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(rect)
+                            .layout(egui::Layout::left_to_right(egui::Align::Min)),
+                    );
+                    table_ui.style_mut().interaction.selectable_labels = false;
+                    Table::new()
+                        .id_salt(("xy_assignment_table", &id_salt))
+                        .auto_size_mode(egui_table::AutoSizeMode::OnParentResize)
+                        .num_rows(row_count as u64)
+                        .columns(columns)
+                        .headers(vec![EgHeaderRow::new(24.0)])
+                        .show(&mut table_ui, &mut delegate);
                 }
 
-                if pending_drop.is_none() {
-                    if let Some(update) = dnd_resp.final_update() {
-                        if let Some(p) = &own_drag {
-                            if p.items.len() > 1 {
-                                let start = ui
-                                    .ctx()
-                                    .data_mut(|d| {
-                                        d.get_temp::<Vec<(
-                                        Option<TraceRef>,
-                                        Option<TraceRef>,
-                                        TraceLook,
-                                    )>>(start_order_key)
-                                    })
-                                    .unwrap_or_else(|| pairs_snapshot.clone());
-                                let moved: HashSet<TraceRef> = p.trace_refs().into_iter().collect();
-                                Self::group_move_pairs(pairs, &start, update.to, &moved);
-                            }
-                        }
-                    }
-                }
-
-                // Pair-level selection: clicking a member selects the whole pair.
-                // Re-find the pair by member — it may have shifted during the drag.
-                if let Some((_idx, member, mods)) = sel_click {
-                    let idx = pairs
-                        .iter()
-                        .position(|(px, py, _)| {
-                            px.as_ref() == Some(&member) || py.as_ref() == Some(&member)
-                        })
-                        .unwrap_or(0);
-                    let pair_key = pairs
-                        .get(idx)
-                        .and_then(|(px, py, _)| px.clone().or_else(|| py.clone()));
-                    if let Some(key_ref) = pair_key {
-                        if mods.shift {
-                            // Range over pair rows using each row's first member.
-                            let ordered: Vec<TraceRef> = pairs
-                                .iter()
-                                .filter_map(|(px, py, _)| px.clone().or_else(|| py.clone()))
-                                .collect();
-                            // Determine the index range first, then select all
-                            // members of the covered pairs.
-                            let anchor_t = selection
-                                .anchor
-                                .as_ref()
-                                .and_then(|(k, t)| (*k == list_key).then(|| t.clone()));
-                            let a = anchor_t
-                                .and_then(|t| ordered.iter().position(|o| o == &t))
-                                .unwrap_or(idx);
-                            let (lo, hi) = (a.min(idx), a.max(idx));
-                            if !mods.command {
-                                selection.traces.clear();
-                            }
-                            for (px, py, _) in pairs.iter().take(hi + 1).skip(lo) {
-                                if let Some(t) = px {
-                                    selection.traces.insert(t.clone());
-                                }
-                                if let Some(t) = py {
-                                    selection.traces.insert(t.clone());
-                                }
-                            }
-                            selection.anchor = Some((list_key, key_ref));
-                        } else if mods.command {
-                            let (px, py, _) = &pairs[idx];
-                            let members: Vec<TraceRef> =
-                                [px.clone(), py.clone()].into_iter().flatten().collect();
-                            let selected = members.iter().any(|t| selection.traces.contains(t));
-                            if selected {
-                                for t in &members {
-                                    selection.traces.remove(t);
-                                }
-                            } else {
-                                for t in members {
-                                    selection.traces.insert(t);
-                                }
-                            }
-                            selection.anchor = Some((list_key, key_ref));
-                        } else {
-                            // Plain click collapses the selection to this pair;
-                            // clicking the already-sole-selected pair releases the
-                            // selection entirely.
-                            let members: Vec<TraceRef> =
-                                [pairs[idx].0.clone(), pairs[idx].1.clone()]
-                                    .into_iter()
-                                    .flatten()
-                                    .collect();
-                            let sole = !members.is_empty()
-                                && selection.traces.len() == members.len()
-                                && members.iter().all(|t| selection.traces.contains(t));
-                            selection.traces.clear();
-                            if !sole {
-                                selection.traces.extend(members);
-                            }
-                            selection.anchor = Some((list_key, key_ref));
-                        }
-                    }
-                }
-
-                let dragging = dragging_payload.as_ref();
+                let dragging = global_dragging.clone();
                 if let Some(dropped) = Self::render_drop_slot(
                     ui,
                     ("pair_drop_end", &id_salt),
-                    dragging,
-                    drag_active,
+                    dragging.as_ref(),
+                    dragging.is_some(),
                     "Drop trace / pair here",
                 ) {
                     let idx = pairs.len();
@@ -2306,6 +2168,96 @@ impl ScopeSettingsUiPanel {
                 }
             });
         });
+
+        if let Some((target, insert_after, payload)) = reorder_request {
+            let moved: HashSet<TraceRef> = payload.trace_refs().into_iter().collect();
+            let is_moved = |pair: &(Option<TraceRef>, Option<TraceRef>, TraceLook)| {
+                pair.0.as_ref().is_some_and(|t| moved.contains(t))
+                    || pair.1.as_ref().is_some_and(|t| moved.contains(t))
+            };
+            let moved_rows: Vec<_> = pairs_snapshot
+                .iter()
+                .filter(|pair| is_moved(pair))
+                .cloned()
+                .collect();
+            if !moved_rows.is_empty() {
+                Self::reorder_grouped_rows(pairs, &pairs_snapshot, target, insert_after, is_moved);
+            }
+            *global_dragging = None;
+        }
+
+        if let Some(idx) = open_editor_request {
+            *open_pair_editor = idx;
+        }
+
+        // Pair-level selection: clicking a member selects the whole pair.
+        if let Some((_idx, member, mods)) = sel_click {
+            let idx = pairs
+                .iter()
+                .position(|(px, py, _)| {
+                    px.as_ref() == Some(&member) || py.as_ref() == Some(&member)
+                })
+                .unwrap_or(0);
+            let pair_key = pairs
+                .get(idx)
+                .and_then(|(px, py, _)| px.clone().or_else(|| py.clone()));
+            if let Some(key_ref) = pair_key {
+                if mods.shift {
+                    let ordered: Vec<TraceRef> = pairs
+                        .iter()
+                        .filter_map(|(px, py, _)| px.clone().or_else(|| py.clone()))
+                        .collect();
+                    let anchor_t = selection
+                        .anchor
+                        .as_ref()
+                        .and_then(|(k, t)| (*k == list_key).then(|| t.clone()));
+                    let a = anchor_t
+                        .and_then(|t| ordered.iter().position(|o| o == &t))
+                        .unwrap_or(idx);
+                    let (lo, hi) = (a.min(idx), a.max(idx));
+                    if !mods.command {
+                        selection.traces.clear();
+                    }
+                    for (px, py, _) in pairs.iter().take(hi + 1).skip(lo) {
+                        if let Some(t) = px {
+                            selection.traces.insert(t.clone());
+                        }
+                        if let Some(t) = py {
+                            selection.traces.insert(t.clone());
+                        }
+                    }
+                    selection.anchor = Some((list_key, key_ref));
+                } else if mods.command {
+                    let (px, py, _) = &pairs[idx];
+                    let members: Vec<TraceRef> =
+                        [px.clone(), py.clone()].into_iter().flatten().collect();
+                    let selected = members.iter().any(|t| selection.traces.contains(t));
+                    if selected {
+                        for t in &members {
+                            selection.traces.remove(t);
+                        }
+                    } else {
+                        for t in members {
+                            selection.traces.insert(t);
+                        }
+                    }
+                    selection.anchor = Some((list_key, key_ref));
+                } else {
+                    let members: Vec<TraceRef> = [pairs[idx].0.clone(), pairs[idx].1.clone()]
+                        .into_iter()
+                        .flatten()
+                        .collect();
+                    let sole = !members.is_empty()
+                        && selection.traces.len() == members.len()
+                        && members.iter().all(|t| selection.traces.contains(t));
+                    selection.traces.clear();
+                    if !sole {
+                        selection.traces.extend(members);
+                    }
+                    selection.anchor = Some((list_key, key_ref));
+                }
+            }
+        }
 
         // Apply bulk cell clears collected from multi-selected rows.
         if !removed_x.is_empty() || !removed_y.is_empty() {
@@ -2335,12 +2287,6 @@ impl ScopeSettingsUiPanel {
         // A completed drop releases the multi-selection.
         if dropped_payload.is_some() {
             selection.clear();
-        }
-
-        if drag_active {
-            if let Some(p) = dragging_payload {
-                *global_dragging = Some(p);
-            }
         }
 
         let after: Vec<(Option<TraceRef>, Option<TraceRef>)> = pairs
@@ -2468,35 +2414,6 @@ impl ScopeSettingsUiPanel {
                 let mut tmp: Vec<Option<TraceRef>> =
                     scope.trace_order.iter().cloned().map(Some).collect();
 
-                // Build a trace→color map keyed by TraceRef so that removals
-                // and reorders inside render_trace_list don't misalign colors.
-                let color_map: HashMap<TraceRef, Color32> = tmp
-                    .iter()
-                    .filter_map(|t| t.as_ref())
-                    .filter_map(|t| {
-                        traces_collection
-                            .get_trace(t)
-                            .map(|tr| (t.clone(), tr.look.color))
-                    })
-                    .collect();
-
-                let mut colors: Vec<Color32> = tmp
-                    .iter()
-                    .map(|t| {
-                        t.as_ref()
-                            .and_then(|t| color_map.get(t).copied())
-                            .unwrap_or(Color32::WHITE)
-                    })
-                    .collect();
-
-                // Snapshot the trace order before rendering so we can map
-                // color-chooser edits (indexed on the original order) back
-                // to traces by identity after render_trace_list may have
-                // removed or reordered entries.
-                let pre_render_order: Vec<Option<TraceRef>> = tmp.clone();
-
-                let color_refs: Vec<&mut Color32> = colors.iter_mut().collect();
-
                 let mut open_editor_idx = usize::MAX;
 
                 let (changed, dropped) = Self::render_trace_list(
@@ -2510,29 +2427,11 @@ impl ScopeSettingsUiPanel {
                         traces: &mut tmp,
                         empty_label: "Drop trace here",
                         preserve_slots: false,
-                        color_chooser: Some(color_refs),
                         open_look_editor: Some(&mut open_editor_idx),
                         selection,
                         list_key: TraceListKey::ScopeTraces(scope.id),
                     },
                 );
-
-                // Apply edited colors back by TraceRef identity.
-                // The colors vec is indexed by the *pre-render* order
-                // (before any removals), so pair each color with the
-                // trace that was at that position before rendering.
-                let edited_colors: HashMap<TraceRef, Color32> = pre_render_order
-                    .iter()
-                    .zip(colors.iter())
-                    .filter_map(|(t, &c)| t.as_ref().map(|t| (t.clone(), c)))
-                    .collect();
-                for t in tmp.iter().flatten() {
-                    if let Some(&color) = edited_colors.get(t) {
-                        if let Some(tr_state) = traces_collection.get_trace_mut(t) {
-                            tr_state.look.color = color;
-                        }
-                    }
-                }
 
                 if open_editor_idx != usize::MAX {
                     if let Some(Some(tr)) = tmp.get(open_editor_idx) {
@@ -2795,6 +2694,75 @@ mod tests {
         assert!(matches!(&series[0].color, Color3DSource::Trace(t) if t == &tref("x")));
         assert!(matches!(series[1].x, Axis3DSource::None));
         assert!(matches!(&series[1].y, Axis3DSource::Trace(t) if t == &tref("y")));
+    }
+
+    #[test]
+    fn grouped_reorder_places_contiguous_selection_before_and_after_target() {
+        let before: Vec<Option<TraceRef>> = ["a", "b", "c", "d", "e"]
+            .iter()
+            .map(|name| Some(tref(name)))
+            .collect();
+        let is_moved = |slot: &Option<TraceRef>| {
+            slot.as_ref()
+                .is_some_and(|trace| trace == &tref("a") || trace == &tref("b"))
+        };
+
+        let mut rows = before.clone();
+        ScopeSettingsUiPanel::reorder_grouped_rows(&mut rows, &before, 3, false, is_moved);
+        assert_eq!(
+            rows,
+            ["c", "a", "b", "d", "e"]
+                .iter()
+                .map(|name| Some(tref(name)))
+                .collect::<Vec<_>>()
+        );
+
+        let mut rows = before.clone();
+        ScopeSettingsUiPanel::reorder_grouped_rows(&mut rows, &before, 3, true, is_moved);
+        assert_eq!(
+            rows,
+            ["c", "d", "a", "b", "e"]
+                .iter()
+                .map(|name| Some(tref(name)))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn grouped_reorder_preserves_empty_slots_and_pair_rows() {
+        // Slotted time rows keep holes as holes while the moved group becomes contiguous.
+        let before: Vec<Option<TraceRef>> =
+            vec![Some(tref("a")), None, Some(tref("b")), Some(tref("c"))];
+        let mut rows = before.clone();
+        let is_moved = |slot: &Option<TraceRef>| {
+            slot.as_ref()
+                .is_some_and(|trace| trace == &tref("a") || trace == &tref("b"))
+        };
+        ScopeSettingsUiPanel::reorder_grouped_rows(&mut rows, &before, 3, true, is_moved);
+        assert_eq!(
+            rows,
+            vec![None, Some(tref("c")), Some(tref("a")), Some(tref("b"))]
+        );
+
+        // Pair rows use the same helper with whole-row identity.
+        let pair = |x: &str, y: &str| (Some(tref(x)), Some(tref(y)), TraceLook::default());
+        let before_pairs = vec![pair("x0", "y0"), pair("x1", "y1"), pair("x2", "y2")];
+        let mut rows = before_pairs.clone();
+        let is_moved_pair = |p: &(Option<TraceRef>, Option<TraceRef>, TraceLook)| {
+            p.0.as_ref() == Some(&tref("x0")) || p.0.as_ref() == Some(&tref("x2"))
+        };
+        ScopeSettingsUiPanel::reorder_grouped_rows(
+            &mut rows,
+            &before_pairs,
+            1,
+            true,
+            is_moved_pair,
+        );
+        let members =
+            |p: &(Option<TraceRef>, Option<TraceRef>, TraceLook)| (p.0.clone(), p.1.clone());
+        assert_eq!(members(&rows[0]), (Some(tref("x1")), Some(tref("y1"))));
+        assert_eq!(members(&rows[1]), (Some(tref("x0")), Some(tref("y0"))));
+        assert_eq!(members(&rows[2]), (Some(tref("x2")), Some(tref("y2"))));
     }
 
     #[test]
