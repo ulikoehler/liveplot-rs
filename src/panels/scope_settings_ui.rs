@@ -32,6 +32,7 @@ pub enum DragItem {
         x: Option<TraceRef>,
         y: Option<TraceRef>,
         look: TraceLook,
+        color: Color3DSource,
     },
 }
 
@@ -237,6 +238,7 @@ struct TraceListArgs<'a, S: Hash + std::fmt::Debug> {
     origin_scope_id: Option<usize>,
     traces_collection: &'a mut TracesCollection,
     traces: &'a mut Vec<Option<TraceRef>>,
+    time_colors: Option<&'a mut HashMap<TraceRef, Color3DSource>>,
     empty_label: &'a str,
     preserve_slots: bool,
     open_look_editor: Option<&'a mut usize>,
@@ -530,10 +532,43 @@ impl ScopeSettingsUiPanel {
             if Self::xyz_binding_is_empty(series) {
                 series.look = Self::look_of(traces_collection, trace);
             }
+            let own_axis = match (cell, fixed_time_x) {
+                (XyzCell::X, true) => Some(crate::data::axis1d::GlobalAxis::T),
+                (XyzCell::Y, true) => Some(crate::data::axis1d::GlobalAxis::X),
+                (XyzCell::Z, true) => Some(crate::data::axis1d::GlobalAxis::Y),
+                (XyzCell::X, false) => Some(crate::data::axis1d::GlobalAxis::X),
+                (XyzCell::Y, false) => Some(crate::data::axis1d::GlobalAxis::Y),
+                (XyzCell::Z, false) => Some(crate::data::axis1d::GlobalAxis::Z),
+                (XyzCell::Color, _) => None,
+            };
+            let is_own_axis = own_axis.is_some_and(|axis| {
+                traces_collection
+                    .global_axis_names
+                    .get(&axis)
+                    .is_some_and(|axis_name| axis_name == trace)
+            });
             match cell {
-                XyzCell::X => series.x = Axis3DSource::Trace(trace.clone()),
-                XyzCell::Y => series.y = Axis3DSource::Trace(trace.clone()),
-                XyzCell::Z => series.z = Axis3DSource::Trace(trace.clone()),
+                XyzCell::X => {
+                    series.x = if is_own_axis {
+                        Axis3DSource::None
+                    } else {
+                        Axis3DSource::Trace(trace.clone())
+                    };
+                }
+                XyzCell::Y => {
+                    series.y = if is_own_axis {
+                        Axis3DSource::None
+                    } else {
+                        Axis3DSource::Trace(trace.clone())
+                    };
+                }
+                XyzCell::Z => {
+                    series.z = if is_own_axis {
+                        Axis3DSource::None
+                    } else {
+                        Axis3DSource::Trace(trace.clone())
+                    };
+                }
                 XyzCell::Color => series.color = Color3DSource::Trace(trace.clone()),
             }
         };
@@ -572,6 +607,7 @@ impl ScopeSettingsUiPanel {
         traces_collection: &TracesCollection,
         changed: &mut bool,
         locked_time: bool,
+        column_axis: crate::data::axis1d::GlobalAxis,
     ) -> Option<DragPayload> {
         let mut dropped = None;
         let mut clear = false;
@@ -591,9 +627,8 @@ impl ScopeSettingsUiPanel {
                         let resp = ui
                             .add(
                                 egui::Label::new(
-                                    egui::RichText::new(trace_name.clone()).color(
-                                        trace_text_color(ui, traces_collection, &trace),
-                                    ),
+                                    egui::RichText::new(trace_name.clone())
+                                        .color(trace_text_color(ui, traces_collection, &trace)),
                                 )
                                 .truncate()
                                 .show_tooltip_when_elided(true)
@@ -642,10 +677,16 @@ Right-click for time/index/constant sources",
                         stroke,
                         egui::StrokeKind::Inside,
                     );
+                    let axis_label = match column_axis {
+                        crate::data::axis1d::GlobalAxis::X => "x",
+                        crate::data::axis1d::GlobalAxis::Y => "y",
+                        crate::data::axis1d::GlobalAxis::Z => "z",
+                        crate::data::axis1d::GlobalAxis::T => "t",
+                    };
                     ui.painter().text(
                         rect.center(),
                         egui::Align2::CENTER_CENTER,
-                        "drop / right-click",
+                        axis_label,
                         egui::FontId::proportional(11.0),
                         visuals.text_color(),
                     );
@@ -726,9 +767,8 @@ Right-click for time/index/constant sources",
                         let resp = ui
                             .add(
                                 egui::Label::new(
-                                    egui::RichText::new(trace_name.clone()).color(
-                                        trace_text_color(ui, traces_collection, &trace),
-                                    ),
+                                    egui::RichText::new(trace_name.clone())
+                                        .color(trace_text_color(ui, traces_collection, &trace)),
                                 )
                                 .truncate()
                                 .show_tooltip_when_elided(true)
@@ -871,17 +911,26 @@ Right-click for fixed/Z/time/constant coloring",
 
         impl TableDelegate for XyzTableDelegate<'_> {
             fn header_cell_ui(&mut self, ui: &mut egui::Ui, cell: &egui_table::HeaderCellInfo) {
-                let text = match cell.col_range.start {
+                // XY-time scopes hide the locked internal time column. Their
+                // two editable spatial columns are user-facing x/y even though
+                // they are stored in the Y/Z slots of the shared row model.
+                let logical_col = if self.xy_time_scope && cell.col_range.start >= 4 {
+                    cell.col_range.start + 1
+                } else {
+                    cell.col_range.start
+                };
+                let text = match logical_col {
                     2 => "Mode",
                     3 => "Label",
-                    4 if self.xy_time_scope => "Time",
                     4 => "X",
+                    5 if self.xy_time_scope => "X",
                     5 => "Y",
+                    6 if self.xy_time_scope => "Y",
                     6 => "Z",
                     7 => "Color",
                     _ => "",
                 };
-                if cell.col_range.start >= 4 {
+                if logical_col >= 4 {
                     ui.centered_and_justified(|ui| {
                         ui.strong(text);
                     });
@@ -902,7 +951,12 @@ Right-click for fixed/Z/time/constant coloring",
                 }
                 let drag_active = self.global_dragging.is_some();
                 let series = &mut self.series[row];
-                match cell.col_nr {
+                let logical_col = if self.xy_time_scope && cell.col_nr >= 4 {
+                    cell.col_nr + 1
+                } else {
+                    cell.col_nr
+                };
+                match logical_col {
                     0 => {
                         ui.centered_and_justified(|ui| {
                             if ui.checkbox(&mut series.visible, "").changed() {
@@ -995,6 +1049,15 @@ Right-click for fixed/Z/time/constant coloring",
                             self.traces,
                             self.changed,
                             locked_time,
+                            match (cell_kind, self.xy_time_scope) {
+                                (XyzCell::X, true) => crate::data::axis1d::GlobalAxis::T,
+                                (XyzCell::Y, true) => crate::data::axis1d::GlobalAxis::X,
+                                (XyzCell::Z, true) => crate::data::axis1d::GlobalAxis::Y,
+                                (XyzCell::X, false) => crate::data::axis1d::GlobalAxis::X,
+                                (XyzCell::Y, false) => crate::data::axis1d::GlobalAxis::Y,
+                                (XyzCell::Z, false) => crate::data::axis1d::GlobalAxis::Z,
+                                (XyzCell::Color, _) => crate::data::axis1d::GlobalAxis::T,
+                            },
                         ) {
                             *self.pending_drop = Some((row, cell_kind, payload));
                         }
@@ -1046,7 +1109,7 @@ Right-click for fixed/Z/time/constant coloring",
                 remove_series: &mut remove_series,
                 changed: scope_changed,
             };
-            let columns = vec![
+            let mut columns = vec![
                 egui_table::Column::new(24.0)
                     .range(egui::Rangef::new(22.0, 30.0))
                     .resizable(false),
@@ -1065,6 +1128,12 @@ Right-click for fixed/Z/time/constant coloring",
                     .range(egui::Rangef::new(26.0, 34.0))
                     .resizable(false),
             ];
+            if scope.scope_type.is_xy_time() {
+                // Hide the locked internal time-X column. Logical column
+                // translation in the delegate maps the remaining editable
+                // cells to user-facing x/y/color.
+                columns.remove(4);
+            }
             let content_h = 24.0 + row_count as f32 * 22.0 + 4.0;
             let table_h = content_h.clamp(48.0, 280.0);
             let width = ui.available_width();
@@ -1114,12 +1183,13 @@ Right-click for fixed/Z/time/constant coloring",
             global_dragging.as_ref(),
             global_dragging.is_some(),
             if scope.scope_type.is_xy_time() {
-                "Drop trace(s) — fills Y/Z/color columns; X is fixed to time"
+                "Drop trace(s) — fills x/y/color columns; time is fixed"
             } else {
                 "Drop trace(s) — fills X/Y/Z/color columns"
             },
         ) {
-            pending_drop = Some((scope.xyz_series.len(), XyzCell::X, payload));
+            let default_cell = XyzCell::Z;
+            pending_drop = Some((scope.xyz_series.len(), default_cell, payload));
             *global_dragging = None;
         }
 
@@ -1417,7 +1487,7 @@ Right-click for fixed/Z/time/constant coloring",
 
     fn reorder_trace_order_pairs_first(scope: &mut ScopeData) {
         let mut ordered: Vec<TraceRef> = Vec::new();
-        for (x, y, _look) in scope.xy_pairs.iter() {
+        for (x, y, _look, _color) in scope.xy_pairs.iter() {
             let (Some(x), Some(y)) = (x.as_ref(), y.as_ref()) else {
                 continue;
             };
@@ -1568,6 +1638,7 @@ Right-click for fixed/Z/time/constant coloring",
             origin_scope_id,
             traces_collection,
             traces,
+            time_colors,
             empty_label,
             preserve_slots,
             mut open_look_editor,
@@ -1584,6 +1655,7 @@ Right-click for fixed/Z/time/constant coloring",
 
         struct TimeTableDelegate<'a> {
             rows: &'a mut Vec<Option<TraceRef>>,
+            time_colors: Option<&'a mut HashMap<TraceRef, Color3DSource>>,
             before: &'a [Option<TraceRef>],
             traces_collection: &'a mut TracesCollection,
             selection: &'a mut TraceSelection,
@@ -1655,6 +1727,7 @@ Right-click for fixed/Z/time/constant coloring",
             fn header_cell_ui(&mut self, ui: &mut egui::Ui, cell: &egui_table::HeaderCellInfo) {
                 let text = match cell.col_range.start {
                     2 => "Trace",
+                    3 => "Color",
                     _ => "",
                 };
                 ui.add_space(4.0);
@@ -1724,8 +1797,8 @@ Right-click for fixed/Z/time/constant coloring",
                             .add(
                                 egui::Label::new(text)
                                     .truncate()
-                                .show_tooltip_when_elided(true)
-                                .sense(egui::Sense::click_and_drag()),
+                                    .show_tooltip_when_elided(true)
+                                    .sense(egui::Sense::click_and_drag()),
                             )
                             .on_hover_text(trace_tooltip(self.traces_collection, &trace));
                         if resp.hovered() {
@@ -1752,7 +1825,30 @@ Right-click for fixed/Z/time/constant coloring",
                             *self.global_dragging = None;
                         }
                     }
-                    (3, Some(_trace)) => {
+                    (3, Some(trace)) => {
+                        let Some(time_colors) = self.time_colors.as_deref_mut() else {
+                            return;
+                        };
+                        let color_src = time_colors.entry(trace.clone()).or_default();
+                        let drag_active = self.global_dragging.is_some();
+                        if let Some(payload) = ScopeSettingsUiPanel::render_xyz_color_cell(
+                            ui,
+                            ("time_color_cell", self.origin_scope_id, row),
+                            self.origin_scope_id.unwrap_or(usize::MAX),
+                            color_src,
+                            ui.available_width().max(32.0),
+                            self.global_dragging,
+                            drag_active,
+                            self.traces_collection,
+                            &mut false,
+                        ) {
+                            if let Some(trace) = payload.trace_refs().first() {
+                                *color_src = Color3DSource::Trace(trace.clone());
+                            }
+                            *self.global_dragging = None;
+                        }
+                    }
+                    (4, Some(_trace)) => {
                         ui.centered_and_justified(|ui| {
                             if ui
                                 .small_button(ICON_PALETTE.codepoint)
@@ -1763,7 +1859,7 @@ Right-click for fixed/Z/time/constant coloring",
                             }
                         });
                     }
-                    (4, Some(trace)) => {
+                    (5, Some(trace)) => {
                         ui.centered_and_justified(|ui| {
                             if ui
                                 .small_button(ICON_DELETE)
@@ -1797,6 +1893,7 @@ Right-click for fixed/Z/time/constant coloring",
             {
                 let mut delegate = TimeTableDelegate {
                     rows: traces,
+                    time_colors,
                     before: &before,
                     traces_collection,
                     selection,
@@ -1818,6 +1915,7 @@ Right-click for fixed/Z/time/constant coloring",
                         .range(egui::Rangef::new(28.0, 40.0))
                         .resizable(false),
                     egui_table::Column::new(180.0).range(egui::Rangef::new(90.0, 420.0)),
+                    egui_table::Column::new(82.0).range(egui::Rangef::new(58.0, 180.0)),
                     egui_table::Column::new(28.0)
                         .range(egui::Rangef::new(26.0, 34.0))
                         .resizable(false),
@@ -1937,7 +2035,12 @@ Right-click for fixed/Z/time/constant coloring",
     /// `cell` is the target cell for `DragItem::Trace` items (`XyPair` items
     /// always fill a whole row).
     fn apply_pair_drop(
-        pairs: &mut Vec<(Option<TraceRef>, Option<TraceRef>, TraceLook)>,
+        pairs: &mut Vec<(
+            Option<TraceRef>,
+            Option<TraceRef>,
+            TraceLook,
+            crate::data::scene3d::Color3DSource,
+        )>,
         idx: usize,
         cell: PairCell,
         payload: &DragPayload,
@@ -1949,7 +2052,7 @@ Right-click for fixed/Z/time/constant coloring",
         }
 
         // Move semantics: clear the moved members from all other rows.
-        for (j, (x, y, _)) in pairs.iter_mut().enumerate() {
+        for (j, (x, y, _, _)) in pairs.iter_mut().enumerate() {
             if j == idx {
                 continue;
             }
@@ -1961,24 +2064,41 @@ Right-click for fixed/Z/time/constant coloring",
             }
         }
 
-        let place = |pairs: &mut Vec<(Option<TraceRef>, Option<TraceRef>, TraceLook)>,
+        let place = |pairs: &mut Vec<(
+            Option<TraceRef>,
+            Option<TraceRef>,
+            TraceLook,
+            crate::data::scene3d::Color3DSource,
+        )>,
                      row: usize,
                      cell: PairCell,
                      item: &DragItem| match item {
-            DragItem::XyPair { x, y, look } => {
+            DragItem::XyPair { x, y, look, color } => {
                 if row < pairs.len() {
-                    pairs[row] = (x.clone(), y.clone(), look.clone());
+                    pairs[row] = (x.clone(), y.clone(), look.clone(), color.clone());
                 } else {
-                    pairs.push((x.clone(), y.clone(), look.clone()));
+                    pairs.push((x.clone(), y.clone(), look.clone(), color.clone()));
                 }
             }
             DragItem::Trace(t) => {
                 if row < pairs.len() {
                     let p = &mut pairs[row];
                     let was_empty = p.0.is_none() && p.1.is_none();
+                    let own_axis = match cell {
+                        PairCell::X => crate::data::axis1d::GlobalAxis::X,
+                        PairCell::Y => crate::data::axis1d::GlobalAxis::Y,
+                    };
+                    let is_own_axis = traces_collection
+                        .global_axis_names
+                        .get(&own_axis)
+                        .is_some_and(|axis_name| axis_name == t);
                     match cell {
-                        PairCell::X => p.0 = Some(t.clone()),
-                        PairCell::Y => p.1 = Some(t.clone()),
+                        PairCell::X => {
+                            p.0 = (!is_own_axis).then(|| t.clone());
+                        }
+                        PairCell::Y => {
+                            p.1 = (!is_own_axis).then(|| t.clone());
+                        }
                     }
                     if was_empty {
                         p.2 = Self::look_of(traces_collection, t);
@@ -1988,8 +2108,28 @@ Right-click for fixed/Z/time/constant coloring",
                     // pair can be completed by a later drop on the other cell.
                     let look = Self::look_of(traces_collection, t);
                     match cell {
-                        PairCell::X => pairs.push((Some(t.clone()), None, look)),
-                        PairCell::Y => pairs.push((None, Some(t.clone()), look)),
+                        PairCell::X => {
+                            let axis_name = traces_collection
+                                .global_axis_names
+                                .get(&crate::data::axis1d::GlobalAxis::X);
+                            let x = if axis_name.is_some_and(|axis| axis == t) {
+                                None
+                            } else {
+                                Some(t.clone())
+                            };
+                            pairs.push((x, None, look, Color3DSource::Fixed));
+                        }
+                        PairCell::Y => {
+                            let axis_name = traces_collection
+                                .global_axis_names
+                                .get(&crate::data::axis1d::GlobalAxis::Y);
+                            let y = if axis_name.is_some_and(|axis| axis == t) {
+                                None
+                            } else {
+                                Some(t.clone())
+                            };
+                            pairs.push((None, y, look, Color3DSource::Fixed));
+                        }
                     }
                 }
             }
@@ -2014,7 +2154,7 @@ Right-click for fixed/Z/time/constant coloring",
                     match side {
                         PairCell::X => side = PairCell::Y,
                         PairCell::Y => {
-                            side = PairCell::X;
+                            side = PairCell::Y;
                             row += 1;
                         }
                     }
@@ -2029,7 +2169,7 @@ Right-click for fixed/Z/time/constant coloring",
                         match side {
                             PairCell::X => side = PairCell::Y,
                             PairCell::Y => {
-                                side = PairCell::X;
+                                side = PairCell::Y;
                                 row += 1;
                             }
                         }
@@ -2053,7 +2193,12 @@ Right-click for fixed/Z/time/constant coloring",
         global_dragging: &mut Option<DragPayload>,
         origin_scope_id: usize,
         traces_collection: &mut TracesCollection,
-        pairs: &mut Vec<(Option<TraceRef>, Option<TraceRef>, TraceLook)>,
+        pairs: &mut Vec<(
+            Option<TraceRef>,
+            Option<TraceRef>,
+            TraceLook,
+            crate::data::scene3d::Color3DSource,
+        )>,
         selection: &mut TraceSelection,
         list_key: TraceListKey,
         open_pair_editor: &mut usize,
@@ -2061,7 +2206,7 @@ Right-click for fixed/Z/time/constant coloring",
     ) -> (bool, Option<(usize, DragPayload)>) {
         let before: Vec<(Option<TraceRef>, Option<TraceRef>)> = pairs
             .iter()
-            .map(|(x, y, _)| (x.clone(), y.clone()))
+            .map(|(x, y, _, _)| (x.clone(), y.clone()))
             .collect();
         let pairs_snapshot = pairs.clone();
         let mut pending_drop: Option<(usize, PairCell, DragPayload)> = None;
@@ -2074,8 +2219,13 @@ Right-click for fixed/Z/time/constant coloring",
 
         struct PairTableDelegate<'a> {
             scope_id: usize,
-            pairs: &'a mut Vec<(Option<TraceRef>, Option<TraceRef>, TraceLook)>,
-            snapshot: &'a [(Option<TraceRef>, Option<TraceRef>, TraceLook)],
+            pairs: &'a mut Vec<(
+                Option<TraceRef>,
+                Option<TraceRef>,
+                TraceLook,
+                crate::data::scene3d::Color3DSource,
+            )>,
+            snapshot: &'a [(Option<TraceRef>, Option<TraceRef>, TraceLook, Color3DSource)],
             traces_collection: &'a mut TracesCollection,
             selection: &'a mut TraceSelection,
             global_dragging: &'a mut Option<DragPayload>,
@@ -2090,7 +2240,7 @@ Right-click for fixed/Z/time/constant coloring",
 
         impl PairTableDelegate<'_> {
             fn pair_selected(&self, row: usize) -> bool {
-                self.pairs.get(row).is_some_and(|(x, y, _)| {
+                self.pairs.get(row).is_some_and(|(x, y, _, _)| {
                     x.as_ref()
                         .is_some_and(|t| self.selection.traces.contains(t))
                         || y.as_ref()
@@ -2099,31 +2249,32 @@ Right-click for fixed/Z/time/constant coloring",
             }
 
             fn payload_for(&self, row: usize) -> Option<DragPayload> {
-                let (x, y, look) = self.pairs.get(row)?.clone();
+                let (x, y, look, color) = self.pairs.get(row)?.clone();
                 if x.is_none() && y.is_none() {
                     return None;
                 }
                 let mut items: Vec<DragItem> = if self.pair_selected(row) {
                     self.snapshot
                         .iter()
-                        .filter(|(px, py, _)| {
+                        .filter(|(px, py, _, _)| {
                             px.as_ref()
                                 .is_some_and(|t| self.selection.traces.contains(t))
                                 || py
                                     .as_ref()
                                     .is_some_and(|t| self.selection.traces.contains(t))
                         })
-                        .map(|(px, py, look)| DragItem::XyPair {
+                        .map(|(px, py, look, color)| DragItem::XyPair {
                             x: px.clone(),
                             y: py.clone(),
                             look: look.clone(),
+                            color: color.clone(),
                         })
                         .collect()
                 } else {
                     Vec::new()
                 };
                 if items.is_empty() {
-                    items.push(DragItem::XyPair { x, y, look });
+                    items.push(DragItem::XyPair { x, y, look, color });
                 }
                 Some(DragPayload {
                     items,
@@ -2220,8 +2371,8 @@ Right-click for fixed/Z/time/constant coloring",
                     None => {
                         let dragging = self.global_dragging.clone();
                         let (salt, label) = match cell {
-                            PairCell::X => ("pair_slot_x", "Drop X here"),
-                            PairCell::Y => ("pair_slot_y", "Drop Y here"),
+                            PairCell::X => ("pair_slot_x", "x"),
+                            PairCell::Y => ("pair_slot_y", "y"),
                         };
                         if let Some(dropped) = ScopeSettingsUiPanel::render_drop_slot(
                             ui,
@@ -2244,6 +2395,7 @@ Right-click for fixed/Z/time/constant coloring",
                 let text = match cell.col_range.start {
                     3 => "X",
                     4 => "Y",
+                    5 => "Color",
                     _ => "",
                 };
                 if cell.col_range.start >= 3 {
@@ -2298,6 +2450,27 @@ Right-click for fixed/Z/time/constant coloring",
                     4 => {
                         self.member_cell(ui, row, PairCell::Y);
                     }
+                    5 => {
+                        let drag_active = self.global_dragging.is_some();
+                        let color_src = &mut self.pairs[row].3;
+                        let mut changed = false;
+                        if let Some(payload) = ScopeSettingsUiPanel::render_xyz_color_cell(
+                            ui,
+                            ("xy_color_cell", self.scope_id, row),
+                            self.scope_id,
+                            color_src,
+                            ui.available_width().max(32.0),
+                            self.global_dragging,
+                            drag_active,
+                            self.traces_collection,
+                            &mut changed,
+                        ) {
+                            if let Some(trace) = payload.trace_refs().first() {
+                                *color_src = Color3DSource::Trace(trace.clone());
+                            }
+                            *self.global_dragging = None;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -2340,6 +2513,7 @@ Right-click for fixed/Z/time/constant coloring",
                             .resizable(false),
                         egui_table::Column::new(120.0).range(egui::Rangef::new(62.0, 280.0)),
                         egui_table::Column::new(120.0).range(egui::Rangef::new(62.0, 280.0)),
+                        egui_table::Column::new(88.0).range(egui::Rangef::new(58.0, 180.0)),
                     ];
                     let content_h = 24.0 + row_count as f32 * 22.0 + 4.0;
                     let table_h = content_h.clamp(48.0, 280.0);
@@ -2372,17 +2546,18 @@ Right-click for fixed/Z/time/constant coloring",
                     let idx = pairs.len();
                     dropped_payload = Some((idx, dropped.clone()));
                     *global_dragging = None;
-                    pending_drop = Some((idx, PairCell::X, dropped));
+                    pending_drop = Some((idx, PairCell::Y, dropped));
                 }
             });
         });
 
         if let Some((target, insert_after, payload)) = reorder_request {
             let moved: HashSet<TraceRef> = payload.trace_refs().into_iter().collect();
-            let is_moved = |pair: &(Option<TraceRef>, Option<TraceRef>, TraceLook)| {
-                pair.0.as_ref().is_some_and(|t| moved.contains(t))
-                    || pair.1.as_ref().is_some_and(|t| moved.contains(t))
-            };
+            let is_moved =
+                |pair: &(Option<TraceRef>, Option<TraceRef>, TraceLook, Color3DSource)| {
+                    pair.0.as_ref().is_some_and(|t| moved.contains(t))
+                        || pair.1.as_ref().is_some_and(|t| moved.contains(t))
+                };
             let moved_rows: Vec<_> = pairs_snapshot
                 .iter()
                 .filter(|pair| is_moved(pair))
@@ -2402,18 +2577,18 @@ Right-click for fixed/Z/time/constant coloring",
         if let Some((_idx, member, mods)) = sel_click {
             let idx = pairs
                 .iter()
-                .position(|(px, py, _)| {
+                .position(|(px, py, _, _)| {
                     px.as_ref() == Some(&member) || py.as_ref() == Some(&member)
                 })
                 .unwrap_or(0);
             let pair_key = pairs
                 .get(idx)
-                .and_then(|(px, py, _)| px.clone().or_else(|| py.clone()));
+                .and_then(|(px, py, _, _)| px.clone().or_else(|| py.clone()));
             if let Some(key_ref) = pair_key {
                 if mods.shift {
                     let ordered: Vec<TraceRef> = pairs
                         .iter()
-                        .filter_map(|(px, py, _)| px.clone().or_else(|| py.clone()))
+                        .filter_map(|(px, py, _, _)| px.clone().or_else(|| py.clone()))
                         .collect();
                     let anchor_t = selection
                         .anchor
@@ -2426,7 +2601,7 @@ Right-click for fixed/Z/time/constant coloring",
                     if !mods.command {
                         selection.traces.clear();
                     }
-                    for (px, py, _) in pairs.iter().take(hi + 1).skip(lo) {
+                    for (px, py, _, _) in pairs.iter().take(hi + 1).skip(lo) {
                         if let Some(t) = px {
                             selection.traces.insert(t.clone());
                         }
@@ -2436,7 +2611,7 @@ Right-click for fixed/Z/time/constant coloring",
                     }
                     selection.anchor = Some((list_key, key_ref));
                 } else if mods.command {
-                    let (px, py, _) = &pairs[idx];
+                    let (px, py, _, _) = &pairs[idx];
                     let members: Vec<TraceRef> =
                         [px.clone(), py.clone()].into_iter().flatten().collect();
                     let selected = members.iter().any(|t| selection.traces.contains(t));
@@ -2469,7 +2644,7 @@ Right-click for fixed/Z/time/constant coloring",
 
         // Apply bulk cell clears collected from multi-selected rows.
         if !removed_x.is_empty() || !removed_y.is_empty() {
-            for (px, py, _) in pairs.iter_mut() {
+            for (px, py, _, _) in pairs.iter_mut() {
                 if px.as_ref().is_some_and(|t| removed_x.contains(t)) {
                     *px = None;
                 }
@@ -2480,7 +2655,7 @@ Right-click for fixed/Z/time/constant coloring",
         }
 
         // Drop empty rows and apply pending drops.
-        pairs.retain(|(x, y, _)| x.is_some() || y.is_some());
+        pairs.retain(|(x, y, _, _)| x.is_some() || y.is_some());
         if let Some((idx, cell, payload)) = pending_drop {
             Self::apply_pair_drop(
                 pairs,
@@ -2489,7 +2664,7 @@ Right-click for fixed/Z/time/constant coloring",
                 &payload,
                 traces_collection,
             );
-            pairs.retain(|(x, y, _)| x.is_some() || y.is_some());
+            pairs.retain(|(x, y, _, _)| x.is_some() || y.is_some());
         }
 
         // A completed drop releases the multi-selection.
@@ -2499,7 +2674,7 @@ Right-click for fixed/Z/time/constant coloring",
 
         let after: Vec<(Option<TraceRef>, Option<TraceRef>)> = pairs
             .iter()
-            .map(|(x, y, _)| (x.clone(), y.clone()))
+            .map(|(x, y, _, _)| (x.clone(), y.clone()))
             .collect();
         (after != before, dropped_payload)
     }
@@ -2542,8 +2717,7 @@ Right-click for fixed/Z/time/constant coloring",
             let refs = payload.trace_refs();
             if let Some(src) = payload.origin_scope_id {
                 if src != scope_id {
-                    resp.moved_from_scope =
-                        Some((src, payload.source_removal_trace_refs()));
+                    resp.moved_from_scope = Some((src, payload.source_removal_trace_refs()));
                 }
             }
             scope.assign_new_traces(refs, traces_collection);
@@ -2636,6 +2810,7 @@ Right-click for fixed/Z/time/constant coloring",
                         origin_scope_id: Some(scope.id),
                         traces_collection,
                         traces: &mut tmp,
+                        time_colors: Some(&mut scope.time_colors),
                         empty_label: "Drop trace here",
                         preserve_slots: false,
                         open_look_editor: Some(&mut open_editor_idx),
@@ -2791,7 +2966,7 @@ mod tests {
 
     #[test]
     fn pair_drop_alternates_traces_into_xy_cells() {
-        // A flat selection dropped onto an XY scope forms consecutive pairs.
+        // A flat selection forms an explicit pair from the target cell, then defaults further traces to independent-x Y rows.
         let mut pairs = Vec::new();
         let traces = TracesCollection::default();
         ScopeSettingsUiPanel::apply_pair_drop(
@@ -2804,19 +2979,25 @@ mod tests {
         assert_eq!(
             pairs
                 .iter()
-                .map(|(x, y, _)| (x.clone(), y.clone()))
+                .map(|(x, y, _, _)| (x.clone(), y.clone()))
                 .collect::<Vec<_>>(),
             vec![
                 (Some(tref("a")), Some(tref("b"))),
-                (Some(tref("c")), Some(tref("d"))),
+                (None, Some(tref("c"))),
+                (None, Some(tref("d"))),
             ]
         );
     }
 
     #[test]
     fn pair_drop_on_y_cell_starts_alternation_on_y() {
-        // Dropping onto a Y cell fills that cell first, then alternates.
-        let mut pairs = vec![(Some(tref("x0")), None, TraceLook::default())];
+        // Dropping onto a Y cell fills that cell first; following traces default to independent-x Y rows.
+        let mut pairs = vec![(
+            Some(tref("x0")),
+            None,
+            TraceLook::default(),
+            Color3DSource::Fixed,
+        )];
         let traces = TracesCollection::default();
         ScopeSettingsUiPanel::apply_pair_drop(
             &mut pairs,
@@ -2827,16 +3008,28 @@ mod tests {
         );
         assert_eq!(pairs[0].0, Some(tref("x0")));
         assert_eq!(pairs[0].1, Some(tref("a")));
-        assert_eq!(pairs[1].0, Some(tref("b")));
-        assert_eq!(pairs[1].1, Some(tref("c")));
+        assert_eq!(pairs[1].0, None);
+        assert_eq!(pairs[1].1, Some(tref("b")));
+        assert_eq!(pairs[2].0, None);
+        assert_eq!(pairs[2].1, Some(tref("c")));
     }
 
     #[test]
     fn pair_drop_moves_existing_members() {
         // Dropping a trace already in another row clears it there (move).
         let mut pairs = vec![
-            (Some(tref("a")), Some(tref("b")), TraceLook::default()),
-            (Some(tref("c")), Some(tref("d")), TraceLook::default()),
+            (
+                Some(tref("a")),
+                Some(tref("b")),
+                TraceLook::default(),
+                Color3DSource::Fixed,
+            ),
+            (
+                Some(tref("c")),
+                Some(tref("d")),
+                TraceLook::default(),
+                Color3DSource::Fixed,
+            ),
         ];
         let traces = TracesCollection::default();
         ScopeSettingsUiPanel::apply_pair_drop(

@@ -200,6 +200,9 @@ pub struct LineInstance3D {
     pub positions: Vec<[f64; 3]>,
     /// Per-point scalar color values. Empty means fixed-color rendering.
     pub color_values: Vec<f64>,
+    /// Per-point data timestamps used by scoped history fading. Empty means
+    /// the geometry is static/current-time and does not fade.
+    pub time_values: Vec<f64>,
     pub look: TraceLook,
 }
 
@@ -215,6 +218,9 @@ pub struct SurfaceInstance3D {
     pub positions: Vec<[f64; 3]>,
     /// `rows * cols` scalar color values.
     pub color_values: Vec<f64>,
+    /// `rows * cols` data timestamps used by scoped history fading. Empty
+    /// means static/current-time geometry.
+    pub time_values: Vec<f64>,
 }
 
 /// CPU-side scene ready for projection/rendering.
@@ -471,6 +477,7 @@ fn build_line_instance_with_time_filter(
     } else {
         Vec::new()
     };
+    let mut time_values = Vec::with_capacity(indices.len());
 
     let gap_axes = [
         source_global_axis(&binding.x, traces),
@@ -550,6 +557,7 @@ fn build_line_instance_with_time_filter(
             if has_scalar_color {
                 color_values.push(f64::NAN);
             }
+            time_values.push(f64::NAN);
         }
         for (previous, current) in previous_axis_intervals
             .iter_mut()
@@ -564,6 +572,7 @@ fn build_line_instance_with_time_filter(
         if has_scalar_color {
             color_values.push(c);
         }
+        time_values.push(t);
     }
 
     if positions.is_empty() {
@@ -574,6 +583,177 @@ fn build_line_instance_with_time_filter(
         label,
         positions,
         color_values,
+        time_values,
+        look: binding.look.clone(),
+    })
+}
+
+/// Build a line from a math trace that depends on exactly one independent
+/// spatial axis. Axis-dependent math is sampled as `[axis_coordinate, value]`
+/// rather than as a normal timestamped stream, so it cannot be joined with
+/// ordinary time-series channels through the scalar line path.
+///
+/// The math value occupies the XYZ cell it was dropped into; the independent
+/// coordinate occupies the matching default axis cell. Other unbound spatial
+/// cells use zero rather than silently turning the curve into an extruded
+/// surface.
+pub fn build_axis_math_line(
+    binding: &XyzSeriesBinding,
+    traces: &TracesCollection,
+    paused: bool,
+) -> Option<LineInstance3D> {
+    if !binding.visible || !binding.look.visible || binding.mode == XyzRowMode::Surface {
+        return None;
+    }
+    use crate::data::axis1d::GlobalAxis;
+    let axis_cells = [&binding.x, &binding.y, &binding.z];
+    let mut math: Option<(usize, &TraceRef, crate::data::math::AxisDependency)> = None;
+    for (cell, source) in axis_cells.iter().enumerate() {
+        let Axis3DSource::Trace(name) = source else {
+            continue;
+        };
+        let Some(dep) = traces.axis_dependencies.get(name).copied() else {
+            continue;
+        };
+        let spatial_count = dep.x as usize + dep.y as usize + dep.z as usize;
+        if spatial_count == 1 && !dep.t && !dep.time_variable {
+            if math.is_some() {
+                return None;
+            }
+            math = Some((cell, name, dep));
+        }
+    }
+    let (math_cell, math_name, dep) = math?;
+    let independent_axis = if dep.x {
+        GlobalAxis::X
+    } else if dep.y {
+        GlobalAxis::Y
+    } else {
+        GlobalAxis::Z
+    };
+    let independent_cell = match independent_axis {
+        GlobalAxis::X => 0,
+        GlobalAxis::Y => 1,
+        GlobalAxis::Z => 2,
+        GlobalAxis::T => return None,
+    };
+    if !axis_cell_matches_global(
+        axis_cells[independent_cell],
+        independent_axis,
+        independent_axis,
+        traces,
+    ) {
+        return None;
+    }
+    let pts = traces.get_points_ref(math_name, paused)?;
+    if pts.len() < 2 {
+        return None;
+    }
+    let math_offset = traces.get_trace(math_name).map_or(0.0, |tr| tr.offset);
+    let latest_time = traces
+        .traces_iter()
+        .filter(|(name, _)| !traces.axis_trace_names.contains(*name))
+        .filter_map(|(_, tr)| {
+            let pts = if paused {
+                tr.snap.as_ref().unwrap_or(&tr.live)
+            } else {
+                &tr.live
+            };
+            pts.back().map(|p| p[0])
+        })
+        .reduce(f64::max)
+        .unwrap_or_else(|| pts.back().map(|p| p[0]).unwrap_or(0.0));
+    let scalar_color = !matches!(binding.color, Color3DSource::Fixed);
+    let axis1d = traces.global_axes.get(&independent_axis);
+    let mut positions: Vec<[f64; 3]> = Vec::with_capacity(pts.len());
+    let mut color_values = if scalar_color {
+        Vec::with_capacity(pts.len())
+    } else {
+        Vec::new()
+    };
+    let mut previous_interval = None::<usize>;
+
+    for (sample_idx, p) in pts.iter().enumerate() {
+        let independent = p[0];
+        let value = p[1] + math_offset;
+        if !(independent.is_finite() && value.is_finite()) {
+            continue;
+        }
+        if let Some(axis) = axis1d {
+            if let Some(axis_sample) = axis.sample_index_of_value(independent) {
+                let interval = axis.interval_of_sample(axis_sample);
+                if previous_interval.is_some_and(|previous| Some(previous) != interval)
+                    && positions
+                        .last()
+                        .is_some_and(|pos| pos.iter().all(|v| v.is_finite()))
+                {
+                    positions.push([f64::NAN, f64::NAN, f64::NAN]);
+                    if scalar_color {
+                        color_values.push(f64::NAN);
+                    }
+                }
+                if interval.is_some() {
+                    previous_interval = interval;
+                }
+            }
+        }
+
+        let mut position = [0.0, 0.0, 0.0];
+        position[independent_cell] = independent;
+        position[math_cell] = value;
+        for cell in 0..3 {
+            if cell == independent_cell || cell == math_cell {
+                continue;
+            }
+            position[cell] = match axis_cells[cell] {
+                Axis3DSource::None => 0.0,
+                Axis3DSource::Time => latest_time,
+                Axis3DSource::Index => sample_idx as f64,
+                Axis3DSource::Constant(v) => *v,
+                Axis3DSource::Trace(name) => {
+                    sample_trace_value(traces, name, latest_time, paused).unwrap_or(f64::NAN)
+                }
+            };
+        }
+        if !position.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        positions.push(position);
+        if scalar_color {
+            let c = match &binding.color {
+                Color3DSource::Fixed => unreachable!(),
+                Color3DSource::Z => position[2],
+                Color3DSource::Time => latest_time,
+                Color3DSource::Constant(v) => *v,
+                Color3DSource::Trace(name) => {
+                    sample_trace_value(traces, name, latest_time, paused).unwrap_or(f64::NAN)
+                }
+                Color3DSource::Expression(expr) => parse(expr).ok().map_or(f64::NAN, |ast| {
+                    let mut ctx = SpatialEvalContext {
+                        u: sample_idx as f64,
+                        v: 0.0,
+                        t: latest_time,
+                        x: position[0],
+                        y: position[1],
+                        z: position[2],
+                        traces,
+                        paused,
+                    };
+                    eval_spatial(&ast, &mut ctx)
+                }),
+            };
+            color_values.push(c);
+        }
+    }
+
+    if positions.len() < 2 {
+        return None;
+    }
+    Some(LineInstance3D {
+        label: xyz_series_label(binding),
+        positions,
+        color_values,
+        time_values: Vec::new(),
         look: binding.look.clone(),
     })
 }
@@ -589,6 +769,22 @@ fn axis_source_matches_global(
         Axis3DSource::Trace(name) => axis_name.is_some_and(|expected| expected == name),
         Axis3DSource::Time => axis == GlobalAxis::T,
         _ => false,
+    }
+}
+
+/// Match an XYZ table cell against a math-grid axis. Unlike ordinary scalar
+/// line construction, an empty cell in the XYZ table denotes that column's own
+/// independent axis (`X=x`, `Y=y`, `Z=z`). Explicitly dropping the published
+/// axis trace is accepted as the same binding, while `Time` matches `t`.
+fn axis_cell_matches_global(
+    src: &Axis3DSource,
+    column_axis: crate::data::axis1d::GlobalAxis,
+    target_axis: crate::data::axis1d::GlobalAxis,
+    traces: &TracesCollection,
+) -> bool {
+    match src {
+        Axis3DSource::None => column_axis == target_axis,
+        _ => axis_source_matches_global(src, target_axis, traces),
     }
 }
 
@@ -741,6 +937,7 @@ pub fn build_vector_group_line(
         label: xyz_series_label(binding),
         positions,
         color_values,
+        time_values: Vec::new(),
         look: binding.look.clone(),
     })
 }
@@ -906,6 +1103,7 @@ pub fn build_matrix_group_surface(
         geometry: SurfaceGeometry3D::Mesh,
         positions,
         color_values,
+        time_values: Vec::new(),
     })
 }
 
@@ -978,6 +1176,7 @@ pub fn build_vector_time_surface(
         }
         let mut positions = Vec::with_capacity(rows * cols);
         let mut color_values = Vec::with_capacity(rows * cols);
+        let mut time_values = Vec::with_capacity(rows * cols);
         let mut finite_count = 0usize;
         for &ri in &row_ids {
             let time = master.get(ri)?[0];
@@ -998,6 +1197,7 @@ pub fn build_vector_time_surface(
                 color_values.push(group_surface_color(
                     binding, p[0], p[1], p[2], time, traces, paused,
                 ));
+                time_values.push(time);
             }
         }
         if finite_count > 0 {
@@ -1008,6 +1208,7 @@ pub fn build_vector_time_surface(
                 geometry: SurfaceGeometry3D::Mesh,
                 positions,
                 color_values,
+                time_values,
             });
         }
     }
@@ -1040,6 +1241,7 @@ pub fn build_vector_time_surface(
     }
     let mut positions = Vec::with_capacity(rows * cols);
     let mut color_values = Vec::with_capacity(rows * cols);
+    let mut time_values = Vec::with_capacity(rows * cols);
     let mut finite_count = 0usize;
     for &ri in &row_ids {
         let time = master.get(ri)?[0];
@@ -1061,6 +1263,7 @@ pub fn build_vector_time_surface(
             color_values.push(group_surface_color(
                 binding, p[0], p[1], p[2], time, traces, paused,
             ));
+            time_values.push(time);
         }
     }
     if finite_count == 0 {
@@ -1073,6 +1276,7 @@ pub fn build_vector_time_surface(
         geometry: SurfaceGeometry3D::RowLines,
         positions,
         color_values,
+        time_values,
     })
 }
 
@@ -1091,21 +1295,61 @@ pub fn build_math_grid_surface(
     if !binding.visible || !binding.look.visible || binding.mode == XyzRowMode::Line {
         return None;
     }
-    let Axis3DSource::Trace(math_name) = &binding.z else {
-        return None;
-    };
-    let grid = traces.math_grids.get(math_name)?;
-    let transpose_axes = if axis_source_matches_global(&binding.x, grid.horizontal_axis, traces)
-        && axis_source_matches_global(&binding.y, grid.vertical_axis, traces)
-    {
-        false
-    } else if axis_source_matches_global(&binding.x, grid.vertical_axis, traces)
-        && axis_source_matches_global(&binding.y, grid.horizontal_axis, traces)
-    {
-        true
+    use crate::data::axis1d::GlobalAxis;
+    let axis_cells = [&binding.x, &binding.y, &binding.z];
+    // XY-time rows keep the shared time coordinate in the first scene cell so
+    // the camera can present time as the fixed horizontal axis. Their two
+    // user-visible spatial cells therefore represent global x/y in the
+    // remaining Y/Z scene slots. Ordinary XYZ rows use x/y/z directly.
+    let xy_time_orientation = matches!(binding.x, Axis3DSource::Time);
+    let column_axes = if xy_time_orientation {
+        [GlobalAxis::T, GlobalAxis::X, GlobalAxis::Y]
     } else {
-        return None;
+        [GlobalAxis::X, GlobalAxis::Y, GlobalAxis::Z]
     };
+
+    // The math trace may occupy any visible spatial-value cell. XYZ rows
+    // normally put it in Z; fixed-time XYT rows put it in Y because their Z
+    // scene axis is reserved for time. The two independent grid axes are then
+    // mapped to whichever row cells represent those axes (empty cells mean
+    // their own independent x/y/z axis, while Time represents t).
+    let mut math_binding: Option<(usize, &TraceRef, &crate::data::math_grid::MathGrid2D)> = None;
+    for (cell, source) in axis_cells.iter().enumerate() {
+        let Axis3DSource::Trace(name) = source else {
+            continue;
+        };
+        if let Some(grid) = traces.math_grids.get(name) {
+            if math_binding.is_some() {
+                return None;
+            }
+            math_binding = Some((cell, name, grid));
+        }
+    }
+    let (value_cell, _math_name, grid) = math_binding?;
+
+    let mut grid_columns = [usize::MAX; 2];
+    for (grid_slot, grid_axis) in [grid.horizontal_axis, grid.vertical_axis]
+        .iter()
+        .copied()
+        .enumerate()
+    {
+        let mut matches = Vec::new();
+        for cell in 0..3 {
+            if cell == value_cell {
+                continue;
+            }
+            if axis_cell_matches_global(axis_cells[cell], column_axes[cell], grid_axis, traces) {
+                matches.push(cell);
+            }
+        }
+        if matches.len() != 1 {
+            return None;
+        }
+        grid_columns[grid_slot] = matches[0];
+    }
+    if grid_columns[0] == grid_columns[1] {
+        return None;
+    }
 
     let rows = grid.height();
     let cols = grid.width();
@@ -1119,6 +1363,7 @@ pub fn build_math_grid_surface(
     } else {
         Vec::new()
     };
+    let mut sample_time_values = Vec::with_capacity(rows * cols);
     let mut finite_count = 0usize;
 
     for yi in 0..rows {
@@ -1127,21 +1372,40 @@ pub fn build_math_grid_surface(
             let vv = grid.vertical.samples[yi];
             let z = grid.value(xi, yi);
             let valid = z.is_finite();
-            let (x, y) = if transpose_axes { (vv, hv) } else { (hv, vv) };
+            let time = match (grid.horizontal_axis, grid.vertical_axis) {
+                (crate::data::axis1d::GlobalAxis::T, _) => hv,
+                (_, crate::data::axis1d::GlobalAxis::T) => vv,
+                _ => grid.evaluation_time,
+            };
             let pos = if valid {
                 finite_count += 1;
-                [x, y, z]
+                let mut position = [0.0, 0.0, 0.0];
+                position[grid_columns[0]] = hv;
+                position[grid_columns[1]] = vv;
+                position[value_cell] = z;
+                for cell in 0..3 {
+                    if cell == value_cell || cell == grid_columns[0] || cell == grid_columns[1] {
+                        continue;
+                    }
+                    position[cell] = match axis_cells[cell] {
+                        Axis3DSource::None => 0.0,
+                        Axis3DSource::Time => time,
+                        Axis3DSource::Index => yi as f64,
+                        Axis3DSource::Constant(v) => *v,
+                        Axis3DSource::Trace(name) => {
+                            sample_trace_value(traces, name, time, paused).unwrap_or(f64::NAN)
+                        }
+                    };
+                }
+                position
             } else {
                 [f64::NAN, f64::NAN, f64::NAN]
             };
+            let (x, y) = (pos[0], pos[1]);
             sample_positions.push(pos);
+            sample_time_values.push(time);
 
             if scalar_color {
-                let time = match (grid.horizontal_axis, grid.vertical_axis) {
-                    (crate::data::axis1d::GlobalAxis::T, _) => hv,
-                    (_, crate::data::axis1d::GlobalAxis::T) => vv,
-                    _ => grid.evaluation_time,
-                };
                 let c = match &binding.color {
                     Color3DSource::Fixed => unreachable!(),
                     Color3DSource::Z => z,
@@ -1197,9 +1461,15 @@ pub fn build_math_grid_surface(
     let horizontal_breaks = horizontal_break_after.iter().filter(|b| **b).count();
     let vertical_breaks = vertical_break_after.iter().filter(|b| **b).count();
 
-    let (out_rows, out_cols, positions, color_values) =
+    let (out_rows, out_cols, positions, color_values, time_values) =
         if horizontal_breaks == 0 && vertical_breaks == 0 {
-            (rows, cols, sample_positions, sample_color_values)
+            (
+                rows,
+                cols,
+                sample_positions,
+                sample_color_values,
+                sample_time_values,
+            )
         } else {
             let out_cols = cols + horizontal_breaks;
             let out_rows = rows + vertical_breaks;
@@ -1226,6 +1496,7 @@ pub fn build_math_grid_surface(
             } else {
                 Vec::new()
             };
+            let mut time_values = vec![f64::NAN; out_rows * out_cols];
             for (yi, y_offset) in y_offsets.iter().copied().enumerate() {
                 let out_y = yi + y_offset;
                 for (xi, x_offset) in x_offsets.iter().copied().enumerate() {
@@ -1236,9 +1507,10 @@ pub fn build_math_grid_surface(
                     if scalar_color {
                         color_values[dst] = sample_color_values[src];
                     }
+                    time_values[dst] = sample_time_values[src];
                 }
             }
-            (out_rows, out_cols, positions, color_values)
+            (out_rows, out_cols, positions, color_values, time_values)
         };
 
     Some(SurfaceInstance3D {
@@ -1248,6 +1520,7 @@ pub fn build_math_grid_surface(
         geometry: SurfaceGeometry3D::Mesh,
         positions,
         color_values,
+        time_values,
     })
 }
 
@@ -1502,6 +1775,16 @@ pub fn build_scene_with_time_window(
             // A forced surface row has no line fallback; an incompatible
             // surface input should be visibly empty rather than silently
             // changing geometry type.
+            continue;
+        }
+        if let Some(line) = build_axis_math_line(binding, traces, paused) {
+            for &p in &line.positions {
+                extend_bounds(&mut scene.bounds, p);
+            }
+            for &c in &line.color_values {
+                extend_color_bounds(&mut scene.color_bounds, c);
+            }
+            scene.lines.push(line);
             continue;
         }
         if let Some(line) = build_line_instance_with_time_filter(binding, traces, paused, time_min)
@@ -2071,5 +2354,114 @@ mod tests {
         assert_eq!(surface.positions[0], [100.0, 10.0, 110.0]);
         assert_eq!(surface.positions[1], [100.0, 11.0, 111.0]);
         assert_eq!(surface.positions[2], [101.0, 10.0, 210.0]);
+    }
+
+    #[test]
+    fn xyz_math_grid_empty_xy_cells_default_to_independent_axes() {
+        use crate::data::axis1d::{Axis1D, GlobalAxis};
+        use crate::data::math_grid::MathGrid2D;
+
+        let mut traces = TracesCollection::default();
+        traces
+            .global_axis_names
+            .insert(GlobalAxis::X, TraceRef::new("x"));
+        traces
+            .global_axis_names
+            .insert(GlobalAxis::Y, TraceRef::new("y"));
+        let horizontal = Axis1D::from_ranges([(10.0, 11.0)], 2);
+        let vertical = Axis1D::from_ranges([(20.0, 21.0)], 2);
+        let grid = MathGrid2D::new(
+            GlobalAxis::X,
+            GlobalAxis::Y,
+            horizontal,
+            vertical,
+            0.0,
+            vec![30.0, 31.0, 40.0, 41.0],
+        )
+        .unwrap();
+        traces.math_grids.insert(TraceRef::new("field"), grid);
+
+        let binding = XyzSeriesBinding {
+            z: Axis3DSource::Trace(TraceRef::new("field")),
+            ..Default::default()
+        };
+        let scene = build_scene(&[binding], &traces, false);
+        assert_eq!(scene.lines.len(), 0);
+        assert_eq!(scene.surfaces.len(), 1);
+        let surface = &scene.surfaces[0];
+        assert_eq!(surface.positions[0], [10.0, 20.0, 30.0]);
+        assert_eq!(surface.positions[1], [11.0, 20.0, 31.0]);
+        assert_eq!(surface.positions[2], [10.0, 21.0, 40.0]);
+    }
+
+    #[test]
+    fn xy_time_math_grid_empty_visible_x_defaults_to_global_x() {
+        use crate::data::axis1d::{Axis1D, GlobalAxis};
+        use crate::data::math_grid::MathGrid2D;
+
+        let mut traces = TracesCollection::default();
+        traces
+            .global_axis_names
+            .insert(GlobalAxis::X, TraceRef::new("x"));
+        let horizontal = Axis1D::from_ranges([(10.0, 11.0)], 2);
+        let vertical = Axis1D::from_ranges([(100.0, 101.0)], 2);
+        let grid = MathGrid2D::new(
+            GlobalAxis::X,
+            GlobalAxis::T,
+            horizontal,
+            vertical,
+            101.0,
+            vec![110.0, 111.0, 210.0, 211.0],
+        )
+        .unwrap();
+        traces.math_grids.insert(TraceRef::new("field"), grid);
+
+        // Fixed-time XY-time rows store time in the first scene cell. The two
+        // user-visible columns are x/y; an empty x cell is the independent
+        // global x axis and the math value occupies the user-visible y cell
+        // (internally Z).
+        let binding = XyzSeriesBinding {
+            x: Axis3DSource::Time,
+            z: Axis3DSource::Trace(TraceRef::new("field")),
+            ..Default::default()
+        };
+        let scene = build_scene(&[binding], &traces, false);
+        assert_eq!(scene.surfaces.len(), 1);
+        let surface = &scene.surfaces[0];
+        assert_eq!(surface.positions[0], [100.0, 10.0, 110.0]);
+        assert_eq!(surface.positions[1], [100.0, 11.0, 111.0]);
+        assert_eq!(surface.positions[2], [101.0, 10.0, 210.0]);
+    }
+
+    #[test]
+    fn scalar_xyz_lines_and_time_surfaces_carry_fading_timestamps() {
+        let mut traces = TracesCollection::default();
+        add_trace(&mut traces, "x", &[[1.0, 2.0], [2.0, 4.0]]);
+        add_trace(&mut traces, "y", &[[1.0, 3.0], [2.0, 5.0]]);
+        add_trace(&mut traces, "z", &[[1.0, 4.0], [2.0, 6.0]]);
+        let line =
+            build_line_instance(&XyzSeriesBinding::xyz_traces("x", "y", "z"), &traces, false)
+                .unwrap();
+        assert_eq!(line.time_values, vec![1.0, 2.0]);
+
+        traces
+            .vectors
+            .declare("sig", crate::data::vector::VectorShape::Vector(2));
+        for element in 0..2 {
+            add_trace(
+                &mut traces,
+                &format!("sig[{element}]"),
+                &[[1.0, element as f64], [2.0, element as f64 + 1.0]],
+            );
+        }
+        let waterfall = XyzSeriesBinding {
+            x: Axis3DSource::Time,
+            y: Axis3DSource::Index,
+            z: Axis3DSource::Trace(TraceRef::new("sig")),
+            ..Default::default()
+        };
+        let scene = build_scene(&[waterfall], &traces, false);
+        assert_eq!(scene.surfaces.len(), 1);
+        assert_eq!(scene.surfaces[0].time_values, vec![1.0, 1.0, 2.0, 2.0]);
     }
 }

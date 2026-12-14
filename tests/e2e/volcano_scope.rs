@@ -114,6 +114,7 @@ fn volcano_xy_scope_renders_pair() {
             Some(liveplot::TraceRef("xs".into())),
             Some(liveplot::TraceRef("ys".into())),
             Default::default(),
+            Default::default(),
         ));
         s.volcano_enabled = true;
     }

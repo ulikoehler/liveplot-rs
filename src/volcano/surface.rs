@@ -548,7 +548,8 @@ impl RenderWorker {
                             {
                                 let path = format!(
                                     "/tmp/volcano_band_{}x{}.png",
-                                    img.resolution()[0], img.resolution()[1]
+                                    img.resolution()[0],
+                                    img.resolution()[1]
                                 );
                                 let rgba: Vec<u8> = px.iter().flat_map(|p| p.to_array()).collect();
                                 if let Some(buf) = image::RgbaImage::from_raw(
@@ -1060,7 +1061,7 @@ impl VolcanoSurface {
             sig.hash(&mut sh);
         }
         if scope.scope_type == ScopeType::XYScope {
-            for (xn, yn, pl) in scope.xy_pairs.iter() {
+            for (xn, yn, pl, color_source) in scope.xy_pairs.iter() {
                 let (Some(xn), Some(yn)) = (xn, yn) else {
                     continue;
                 };
@@ -1343,7 +1344,7 @@ impl VolcanoSurface {
         // transform run on the worker. The sig gate is new — the
         // join+upload used to run O(N) every frame.
         if scope.scope_type == ScopeType::XYScope {
-            for (x_name, y_name, pair_look) in scope.xy_pairs.iter() {
+            for (x_name, y_name, pair_look, pair_color) in scope.xy_pairs.iter() {
                 let (Some(x_name), Some(y_name)) = (x_name, y_name) else {
                     continue;
                 };

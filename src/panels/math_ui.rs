@@ -233,6 +233,7 @@ impl Panel for MathPanel {
         let axis_generation = data.traces.axis_generation;
         let mut volatile: std::collections::HashSet<TraceRef> = std::collections::HashSet::new();
         let math_defs_snapshot = self.math_traces.clone();
+        data.traces.axis_dependencies.clear();
         for def in self.math_traces.iter_mut() {
             // Formulas with two independent global-axis dependencies are
             // multidimensional scalar fields, not ordinary time series.
@@ -253,14 +254,18 @@ impl Panel for MathPanel {
                 // Avoid clearing an already-empty backing trace: `clear_all`
                 // bumps its data generation and would needlessly invalidate
                 // XYZ scene caches on every frame.
-                if data.traces.get_trace(&def.name).is_some_and(|tr| {
-                    !tr.live.is_empty() || tr.snap.is_some()
-                }) {
+                if data
+                    .traces
+                    .get_trace(&def.name)
+                    .is_some_and(|tr| !tr.live.is_empty() || tr.snap.is_some())
+                {
                     data.traces.clear_trace(&def.name);
                 }
                 continue;
             }
             let inputs = def.input_trace_names();
+            let axis_dependency =
+                def.axis_dependency(&math_defs_snapshot, &data.traces.global_axis_names);
             let uses_axis_input = inputs
                 .iter()
                 .any(|n| data.traces.axis_trace_names.contains(n));
@@ -286,6 +291,9 @@ impl Panel for MathPanel {
             let formula = def.math_formula_string();
             let produced: Vec<TraceRef> = outs.iter().map(|(n, _)| n.clone()).collect();
             for (name, out) in outs {
+                data.traces
+                    .axis_dependencies
+                    .insert(name.clone(), axis_dependency);
                 let tr = data.get_trace_or_new(&name);
                 tr.set_live_points(&out);
                 tr.info = formula.clone();

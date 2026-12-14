@@ -79,7 +79,10 @@ fn matrix_declaration_names_row_major() {
 
     let group = registry(&bed).group(&TraceRef::new("m")).unwrap();
     let names: Vec<&str> = group.elements.iter().map(|t| t.as_str()).collect();
-    assert_eq!(names, ["m[0,0]", "m[0,1]", "m[0,2]", "m[1,0]", "m[1,1]", "m[1,2]"]);
+    assert_eq!(
+        names,
+        ["m[0,0]", "m[0,1]", "m[0,2]", "m[1,0]", "m[1,1]", "m[1,2]"]
+    );
 }
 
 #[test]
@@ -264,7 +267,11 @@ fn split_remove_from_original_clears_existing_scopes() {
     let mut panel = liveplot::panels::LiveplotPanel::default();
     // Original scope holds the whole vector.
     panel.get_data_mut()[0].assign_new_traces(
-        vec![TraceRef::new("a[0]"), TraceRef::new("a[1]"), TraceRef::new("plain")],
+        vec![
+            TraceRef::new("a[0]"),
+            TraceRef::new("a[1]"),
+            TraceRef::new("plain"),
+        ],
         &traces,
     );
 
@@ -320,7 +327,10 @@ fn split_layout_serde_shape() {
         panic!("expected root Tabs");
     };
     let grid = children.iter().find(|c| {
-        matches!(c, liveplot::persistence::ScopeLayoutNodeSerde::Linear { .. })
+        matches!(
+            c,
+            liveplot::persistence::ScopeLayoutNodeSerde::Linear { .. }
+        )
     });
     let Some(liveplot::persistence::ScopeLayoutNodeSerde::Linear {
         direction,
@@ -365,7 +375,7 @@ fn auto_pair_vector_elements_pairs_by_declared_index() {
     let pairs: Vec<(String, String)> = scope
         .xy_pairs
         .iter()
-        .map(|(x, y, _)| (x.as_ref().unwrap().0.clone(), y.as_ref().unwrap().0.clone()))
+        .map(|(x, y, _, _)| (x.as_ref().unwrap().0.clone(), y.as_ref().unwrap().0.clone()))
         .collect();
     assert_eq!(
         pairs,

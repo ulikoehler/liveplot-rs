@@ -124,6 +124,8 @@ fn parity_xy_scope_renders_pair() {
                 Some(liveplot::TraceRef("xs".into())),
                 Some(liveplot::TraceRef("ys".into())),
                 Default::default(),
+                Default::default(),
+                Default::default(),
             ));
             s.volcano_enabled = vol;
         }
@@ -428,6 +430,8 @@ fn parity_xy_viewport_fits_pairs() {
             s.xy_pairs.push((
                 Some(liveplot::TraceRef("xs".into())),
                 Some(liveplot::TraceRef("ys".into())),
+                Default::default(),
+                Default::default(),
                 Default::default(),
             ));
             s.x_axis.auto_fit = true;
@@ -2488,10 +2492,16 @@ fn parity_xy_scope_points() {
             let tx = bed.sink.create_trace("xs", None);
             let ty = bed.sink.create_trace("ys", None);
             let xs: Vec<liveplot::PlotPoint> = (0..200)
-                .map(|i| liveplot::PlotPoint { x: i as f64 * 0.02, y: (i as f64 * 0.02).sin() })
+                .map(|i| liveplot::PlotPoint {
+                    x: i as f64 * 0.02,
+                    y: (i as f64 * 0.02).sin(),
+                })
                 .collect();
             let ys: Vec<liveplot::PlotPoint> = (0..200)
-                .map(|i| liveplot::PlotPoint { x: i as f64 * 0.02, y: (i as f64 * 0.02).cos() })
+                .map(|i| liveplot::PlotPoint {
+                    x: i as f64 * 0.02,
+                    y: (i as f64 * 0.02).cos(),
+                })
                 .collect();
             bed.sink.send_points(&tx, xs).unwrap();
             bed.sink.send_points(&ty, ys).unwrap();
@@ -2615,10 +2625,7 @@ fn parity_fft_visibility_independence() {
         };
         // The volcano surface renders on a worker — poll with wall-time
         // sleeps until `cond` holds on the pixel count.
-        let wait_px = |bed: &mut TestBed,
-                       rect: [f32; 4],
-                       cond: &dyn Fn(u32) -> bool|
-         -> u32 {
+        let wait_px = |bed: &mut TestBed, rect: [f32; 4], cond: &dyn Fn(u32) -> bool| -> u32 {
             let mut n = count_trace_px(bed, rect);
             for _ in 0..120 {
                 if cond(n) {

@@ -1,6 +1,6 @@
 //! Scope data: axis settings, display state, and coordinate management.
 
-use crate::data::scene3d::{Camera3DState, ColorAxisSettings, XyzSeriesBinding};
+use crate::data::scene3d::{Camera3DState, Color3DSource, ColorAxisSettings, XyzSeriesBinding};
 use crate::data::trace_look::TraceLook;
 use crate::data::traces::{TraceRef, TracesCollection};
 use serde::{Deserialize, Serialize};
@@ -159,6 +159,9 @@ pub struct AxisSettings {
     pub value_decimals: usize,
     /// When `true`, the axis label (name and unit) is shown on the plot. This is independent of
     pub show_label: bool,
+    /// Time in seconds over which time-dependent geometry fades out on this
+    /// axis. Zero disables fading/history rendering.
+    pub fade_seconds: f64,
 }
 
 impl Default for AxisSettings {
@@ -172,6 +175,7 @@ impl Default for AxisSettings {
             axis_type: AxisType::Value(ValueFormat::default()),
             value_decimals: 4,
             show_label: false,
+            fade_seconds: 0.0,
         }
     }
 }
@@ -269,7 +273,11 @@ pub struct ScopeData {
     pub x_axis: AxisSettings,
     pub time_window: f64,
     pub scope_type: ScopeType,
-    pub xy_pairs: Vec<(Option<TraceRef>, Option<TraceRef>, TraceLook)>,
+    pub xy_pairs: Vec<(Option<TraceRef>, Option<TraceRef>, TraceLook, Color3DSource)>,
+    /// Optional scalar color bindings for ordinary time-scope rows. Missing
+    /// entries mean fixed trace color. Keyed by trace because time-scope row
+    /// order itself remains a flat trace list.
+    pub time_colors: std::collections::HashMap<TraceRef, Color3DSource>,
     /// Z-axis settings for XYZ scopes.
     pub z_axis: AxisSettings,
     /// Independent scalar/color axis settings for XYZ scopes.
@@ -390,6 +398,7 @@ impl Default for ScopeData {
             time_window: 10.0,
             scope_type: ScopeType::TimeScope,
             xy_pairs: Vec::new(),
+            time_colors: std::collections::HashMap::new(),
             z_axis: AxisSettings::default(),
             color_axis: ColorAxisSettings::default(),
             xyz_series: Vec::new(),
@@ -444,7 +453,7 @@ type XyzFitSceneBounds = (Option<([f64; 3], [f64; 3])>, Option<(f64, f64)>);
 impl ScopeData {
     pub fn remove_trace(&mut self, trace: &TraceRef) {
         self.trace_order.retain(|t| t != trace);
-        for (x, y, _look) in self.xy_pairs.iter_mut() {
+        for (x, y, _look, _color) in self.xy_pairs.iter_mut() {
             if x.as_ref() == Some(trace) {
                 *x = None;
             }
@@ -452,7 +461,9 @@ impl ScopeData {
                 *y = None;
             }
         }
-        self.xy_pairs.retain(|(x, y, _)| x.is_some() || y.is_some());
+        self.xy_pairs
+            .retain(|(x, y, _, _)| x.is_some() || y.is_some());
+        self.time_colors.remove(trace);
         for series in self.xyz_series.iter_mut() {
             for axis in [&mut series.x, &mut series.y, &mut series.z] {
                 if matches!(axis, crate::data::scene3d::Axis3DSource::Trace(t) if t == trace) {
@@ -480,10 +491,23 @@ impl ScopeData {
         }
         let mut changed = false;
         for series in &mut self.xyz_series {
-            if !matches!(series.x, crate::data::scene3d::Axis3DSource::Time) {
-                series.x = crate::data::scene3d::Axis3DSource::Time;
-                changed = true;
+            use crate::data::scene3d::Axis3DSource;
+            if matches!(series.x, Axis3DSource::Time) {
+                continue;
             }
+            if matches!(series.z, Axis3DSource::Time) {
+                // `XyzSeriesBinding::xy_time` uses the mathematical row order
+                // (x, y, time). The fixed-time scene representation keeps time
+                // in the first scene axis so it remains the horizontal axis;
+                // translate the two user-visible spatial cells into Y/Z.
+                let x = std::mem::replace(&mut series.x, Axis3DSource::Time);
+                let y = std::mem::replace(&mut series.y, Axis3DSource::None);
+                series.y = x;
+                series.z = y;
+            } else {
+                series.x = Axis3DSource::Time;
+            }
+            changed = true;
         }
         if changed {
             self.scene3d_cache = None;
@@ -588,7 +612,7 @@ impl ScopeData {
     /// inherit the look of the X trace when available.
     pub fn rebuild_xy_pairs_from_trace_order(&mut self, traces: &TracesCollection) {
         let mut existing: HashMap<(TraceRef, TraceRef), TraceLook> = HashMap::new();
-        for (x, y, look) in self.xy_pairs.iter() {
+        for (x, y, look, _color) in self.xy_pairs.iter() {
             let (Some(x), Some(y)) = (x.as_ref(), y.as_ref()) else {
                 continue;
             };
@@ -596,7 +620,12 @@ impl ScopeData {
         }
 
         let traces_in_order = self.trace_order.clone();
-        let mut rebuilt: Vec<(Option<TraceRef>, Option<TraceRef>, TraceLook)> = Vec::new();
+        let mut rebuilt: Vec<(
+            Option<TraceRef>,
+            Option<TraceRef>,
+            TraceLook,
+            crate::data::scene3d::Color3DSource,
+        )> = Vec::new();
 
         let mut i = 0usize;
         while i < traces_in_order.len() {
@@ -616,7 +645,7 @@ impl ScopeData {
                     .unwrap_or_default()
             };
 
-            rebuilt.push((Some(x), y, look));
+            rebuilt.push((Some(x), y, look, Color3DSource::Fixed));
             i += 2;
         }
         self.xy_pairs = rebuilt;
@@ -654,7 +683,12 @@ impl ScopeData {
         }
         // Pair consecutive bases; elements pair by declared flat index.
         let mut paired: HashSet<TraceRef> = HashSet::new();
-        let mut new_pairs: Vec<(Option<TraceRef>, Option<TraceRef>, TraceLook)> = Vec::new();
+        let mut new_pairs: Vec<(
+            Option<TraceRef>,
+            Option<TraceRef>,
+            TraceLook,
+            crate::data::scene3d::Color3DSource,
+        )> = Vec::new();
         let mut i = 0usize;
         while i + 1 < bases.len() {
             let (xb, yb) = (&bases[i], &bases[i + 1]);
@@ -680,7 +714,12 @@ impl ScopeData {
                     .get_trace(xe)
                     .map(|t| t.look.clone())
                     .unwrap_or_default();
-                new_pairs.push((Some((*xe).clone()), Some((*ye).clone()), look));
+                new_pairs.push((
+                    Some((*xe).clone()),
+                    Some((*ye).clone()),
+                    look,
+                    Color3DSource::Fixed,
+                ));
                 paired.insert((*xe).clone());
                 paired.insert((*ye).clone());
             }
@@ -691,10 +730,15 @@ impl ScopeData {
         }
         // Drop existing pairs touching an auto-paired member (they're being
         // re-paired); keep everything else.
-        let mut kept: Vec<(Option<TraceRef>, Option<TraceRef>, TraceLook)> = self
+        let mut kept: Vec<(
+            Option<TraceRef>,
+            Option<TraceRef>,
+            TraceLook,
+            crate::data::scene3d::Color3DSource,
+        )> = self
             .xy_pairs
             .iter()
-            .filter(|(x, y, _)| {
+            .filter(|(x, y, _, _)| {
                 let touches = |t: &Option<TraceRef>| t.as_ref().is_some_and(|t| paired.contains(t));
                 !touches(x) && !touches(y)
             })
@@ -712,7 +756,7 @@ impl ScopeData {
     /// scope.
     pub fn rebuild_trace_order_from_xy_pairs(&mut self) {
         let mut ordered: Vec<TraceRef> = Vec::new();
-        for (x, y, _look) in self.xy_pairs.iter() {
+        for (x, y, _look, _color) in self.xy_pairs.iter() {
             if let Some(x) = x.as_ref() {
                 ordered.push(x.clone());
             }
@@ -738,7 +782,7 @@ impl ScopeData {
 
         // Keep XY pairs in sync with current traces.
         // Incomplete pairs (None) are allowed, but are not rendered/used until complete.
-        self.xy_pairs.retain(|(x, y, _)| {
+        self.xy_pairs.retain(|(x, y, _, _)| {
             let member_kept = |t: &Option<TraceRef>| {
                 t.as_ref()
                     .is_none_or(|t| traces.contains_key(t) || traces.is_pending(t))
@@ -805,6 +849,12 @@ impl ScopeData {
                 self.cached_y_fit_key = Some(key);
             }
         }
+
+        if self.color_axis.auto_fit
+            && matches!(self.scope_type, ScopeType::TimeScope | ScopeType::XYScope)
+        {
+            self.fit_color_axis_once_2d(traces);
+        }
     }
 
     fn live_update(&mut self, traces: &TracesCollection) {
@@ -843,7 +893,7 @@ impl ScopeData {
             let mut max_x = f64::MIN;
             let tol = 1e-9_f64;
 
-            for (x_name, y_name, pair_look) in self.xy_pairs.iter() {
+            for (x_name, y_name, pair_look, _pair_color) in self.xy_pairs.iter() {
                 let (Some(x_name), Some(y_name)) = (x_name.as_ref(), y_name.as_ref()) else {
                     continue;
                 };
@@ -954,7 +1004,31 @@ impl ScopeData {
             let mut max_y = f64::MIN;
             let tol = 1e-9_f64;
 
-            for (x_name, y_name, pair_look) in self.xy_pairs.iter() {
+            for (x_name, y_name, pair_look, _pair_color) in self.xy_pairs.iter() {
+                // Independent-x rows (`X=x`, one assigned y trace) still have
+                // a meaningful scalar range whether the trace is axis-shaped
+                // or a moving horizontal time-only level.
+                if x_name.is_none() {
+                    let Some(y_name) = y_name.as_ref() else {
+                        continue;
+                    };
+                    let Some(y_tr) = traces.get_trace(y_name) else {
+                        continue;
+                    };
+                    if !pair_look.visible || !y_tr.look.visible {
+                        continue;
+                    }
+                    if let Some(y_pts) = traces.get_points_ref(y_name, self.paused) {
+                        for point in y_pts.iter() {
+                            let y = point[1] + y_tr.offset;
+                            if y.is_finite() {
+                                min_y = min_y.min(y);
+                                max_y = max_y.max(y);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 let (Some(x_name), Some(y_name)) = (x_name.as_ref(), y_name.as_ref()) else {
                     continue;
                 };
@@ -1069,10 +1143,42 @@ impl ScopeData {
         self.fit_y_bounds(traces, not_shrink);
     }
 
-    fn xyz_fit_scene_bounds(
-        &self,
-        traces: &TracesCollection,
-    ) -> XyzFitSceneBounds {
+    /// Fit the scalar color axis for ordinary time/XY scopes. These scopes
+    /// currently support fixed or trace-driven scalar colors, so the fit is a
+    /// direct min/max scan of the bound scalar traces (including offsets).
+    pub fn fit_color_axis_once_2d(&mut self, traces: &TracesCollection) {
+        let mut sources = Vec::new();
+        if self.scope_type == ScopeType::XYScope {
+            for (_, _, _, color) in &self.xy_pairs {
+                sources.push(color);
+            }
+        } else if self.scope_type == ScopeType::TimeScope {
+            sources.extend(self.time_colors.values());
+        }
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        for source in sources {
+            let crate::data::scene3d::Color3DSource::Trace(name) = source else {
+                continue;
+            };
+            let Some(points) = traces.get_points_ref(name, self.paused) else {
+                continue;
+            };
+            let offset = traces.get_trace(name).map_or(0.0, |tr| tr.offset);
+            for point in points.iter() {
+                let value = point[1] + offset;
+                if value.is_finite() {
+                    lo = lo.min(value);
+                    hi = hi.max(value);
+                }
+            }
+        }
+        if let Some(range) = Self::momentary_fit_range(lo, hi) {
+            self.color_axis.bounds = range;
+        }
+    }
+
+    fn xyz_fit_scene_bounds(&self, traces: &TracesCollection) -> XyzFitSceneBounds {
         if let Some((_, scene)) = &self.scene3d_cache {
             return (scene.bounds, scene.color_bounds);
         }
@@ -1216,14 +1322,14 @@ impl ScopeData {
                 }
             }
             (ScopeType::XYScope, true) => {
-                for (x, _, _) in &self.xy_pairs {
+                for (x, _, _, _) in &self.xy_pairs {
                     if let Some(trace) = x {
                         push_name(trace);
                     }
                 }
             }
             (ScopeType::XYScope, false) => {
-                for (_, y, _) in &self.xy_pairs {
+                for (_, y, _, _) in &self.xy_pairs {
                     if let Some(trace) = y {
                         push_name(trace);
                     }
@@ -1258,7 +1364,7 @@ impl ScopeData {
                     }
                 }
                 (ScopeType::XYScope, true) => {
-                    for (x, _, _) in &self.xy_pairs {
+                    for (x, _, _, _) in &self.xy_pairs {
                         if let Some(trace) = x {
                             if !names.iter().any(|name| name == &trace.0) {
                                 names.push(trace.0.clone());
@@ -1267,7 +1373,7 @@ impl ScopeData {
                     }
                 }
                 (ScopeType::XYScope, false) => {
-                    for (_, y, _) in &self.xy_pairs {
+                    for (_, y, _, _) in &self.xy_pairs {
                         if let Some(trace) = y {
                             if !names.iter().any(|name| name == &trace.0) {
                                 names.push(trace.0.clone());

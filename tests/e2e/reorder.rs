@@ -128,11 +128,13 @@ fn xy_assignment_table_drag_handle_reorders_whole_pairs() {
                 Some(liveplot::TraceRef::new("aaa")),
                 Some(liveplot::TraceRef::new("bbb")),
                 TraceLook::default(),
+                Default::default(),
             ),
             (
                 Some(liveplot::TraceRef::new("ccc")),
                 Some(liveplot::TraceRef::new("ddd")),
                 TraceLook::default(),
+                Default::default(),
             ),
         ];
         s.trace_order = vec![
@@ -168,7 +170,7 @@ fn xy_assignment_table_drag_handle_reorders_whole_pairs() {
     let pairs: Vec<(String, String)> = scope(&bed, 0)
         .xy_pairs
         .iter()
-        .map(|(x, y, _)| (x.as_ref().unwrap().0.clone(), y.as_ref().unwrap().0.clone()))
+        .map(|(x, y, _, _)| (x.as_ref().unwrap().0.clone(), y.as_ref().unwrap().0.clone()))
         .collect();
     assert_eq!(
         pairs,

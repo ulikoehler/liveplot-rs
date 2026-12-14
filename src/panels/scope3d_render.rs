@@ -606,11 +606,35 @@ fn push_line_segment(
     mesh.indices.extend_from_slice(&[i0, i1, i2, i0, i2, i3]);
 }
 
+fn faded_color(
+    color: egui::Color32,
+    time: f64,
+    latest_time: Option<f64>,
+    fade_seconds: f64,
+) -> egui::Color32 {
+    if fade_seconds <= 0.0 || !time.is_finite() {
+        return color;
+    }
+    let Some(latest) = latest_time else {
+        return color;
+    };
+    let age = (latest - time).max(0.0);
+    if age >= fade_seconds {
+        return egui::Color32::TRANSPARENT;
+    }
+    let scale = (1.0 - age / fade_seconds).clamp(0.0, 1.0) as f32;
+    let alpha = (f32::from(color.a()) * scale).round().clamp(0.0, 255.0) as u8;
+    egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn append_projected_polyline(
     mesh: &mut Mesh,
     positions: &[[f64; 3]],
     color_values: &[f64],
+    time_values: &[f64],
+    latest_time: Option<f64>,
+    fade_seconds: f64,
     projector: &Projector,
     color_axis: &crate::data::scene3d::ColorAxisSettings,
     fixed_color: egui::Color32,
@@ -638,7 +662,7 @@ fn append_projected_polyline(
             continue;
         }
         let pr = projector.project(p);
-        let color = if scalar_colors {
+        let base_color = if scalar_colors {
             color_values
                 .get(i)
                 .and_then(|v| normalize_color_value(*v, color_axis))
@@ -647,6 +671,13 @@ fn append_projected_polyline(
         } else {
             fixed_color
         };
+        let color = time_values.get(i).copied().map_or(base_color, |time| {
+            faded_color(base_color, time, latest_time, fade_seconds)
+        });
+        if color.a() == 0 {
+            prev = None;
+            continue;
+        }
         if let Some((pa, ca)) = prev {
             push_line_segment(mesh, pa, pr, ca, color, width.max(0.7));
         }
@@ -658,6 +689,8 @@ fn surface_mesh(
     surface: &crate::data::scene3d::SurfaceInstance3D,
     projector: &Projector,
     color_axis: &crate::data::scene3d::ColorAxisSettings,
+    latest_time: Option<f64>,
+    fade_seconds: f64,
 ) -> Mesh {
     let topology = mesh_index_topology(surface.rows, surface.cols);
     let mut projected = Vec::with_capacity(surface.positions.len());
@@ -667,9 +700,16 @@ fn surface_mesh(
             let pr = projector.project(p);
             projected.push(Some(pr));
             let scalar = surface.color_values.get(i).copied().unwrap_or(f64::NAN);
-            let color = normalize_color_value(scalar, color_axis)
+            let base_color = normalize_color_value(scalar, color_axis)
                 .map(|x| sample_colormap(color_axis.colormap, x))
                 .unwrap_or(egui::Color32::from_rgb(100, 140, 190));
+            let color = surface
+                .time_values
+                .get(i)
+                .copied()
+                .map_or(base_color, |time| {
+                    faded_color(base_color, time, latest_time, fade_seconds)
+                });
             vertices.push(Vertex {
                 pos: pr.pos,
                 uv: WHITE_UV,
@@ -1229,7 +1269,13 @@ pub fn render_xyz_scope(
     for surface in &scene.surfaces {
         match surface.geometry {
             SurfaceGeometry3D::Mesh => {
-                let mesh = surface_mesh(surface, &projector, &data.color_axis);
+                let mesh = surface_mesh(
+                    surface,
+                    &projector,
+                    &data.color_axis,
+                    scene.latest_time,
+                    data.x_axis.fade_seconds,
+                );
                 if !mesh.indices.is_empty() {
                     painter.add(egui::Shape::mesh(mesh));
                 }
@@ -1247,6 +1293,13 @@ pub fn render_xyz_scope(
                         &mut mesh,
                         &surface.positions[start..end],
                         &surface.color_values[start..end],
+                        if surface.time_values.len() == surface.positions.len() {
+                            &surface.time_values[start..end]
+                        } else {
+                            &[]
+                        },
+                        scene.latest_time,
+                        data.x_axis.fade_seconds,
                         &projector,
                         &data.color_axis,
                         egui::Color32::from_rgb(100, 170, 240),
@@ -1282,6 +1335,9 @@ pub fn render_xyz_scope(
             &mut mesh,
             &line.positions,
             &line.color_values,
+            &line.time_values,
+            scene.latest_time,
+            data.x_axis.fade_seconds,
             &projector,
             &data.color_axis,
             line.look.color,
@@ -1440,6 +1496,9 @@ mod tests {
             &mut mesh,
             &positions,
             &[],
+            &[],
+            None,
+            0.0,
             &projector,
             &crate::data::scene3d::ColorAxisSettings::default(),
             egui::Color32::WHITE,
@@ -1472,6 +1531,9 @@ mod tests {
                 &mut mesh,
                 &positions,
                 &[],
+                &[],
+                None,
+                0.0,
                 &projector,
                 &color_axis,
                 egui::Color32::WHITE,
@@ -1529,6 +1591,7 @@ mod tests {
                 label: "line".to_string(),
                 positions: vec![[-1.0, 0.0, 0.0], target, [1.0, 0.0, 0.0]],
                 color_values: Vec::new(),
+                time_values: Vec::new(),
                 look: Default::default(),
             }],
             ..Default::default()

@@ -137,15 +137,18 @@ fn main() -> eframe::Result<()> {
             Some(TraceRef::new("u")),
             Some(TraceRef::new("v")),
             Default::default(),
+            Default::default(),
         ));
         s.xy_pairs.push((
             Some(TraceRef::new("x")),
             Some(TraceRef::new("sineX")),
             Default::default(),
+            Default::default(),
         ));
         s.xy_pairs.push((
             Some(TraceRef::new("y")),
             Some(TraceRef::new("cosY")),
+            Default::default(),
             Default::default(),
         ));
     }

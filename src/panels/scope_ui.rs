@@ -1,8 +1,10 @@
+use egui::epaint::{Mesh, Vertex, WHITE_UV};
 use egui::{Color32, Ui};
 use egui_plot::{Line, Plot, PlotMemory, Points};
 use serde::{Deserialize, Serialize};
 
 use crate::data::density_render::paint_density;
+use crate::data::scene3d::{normalize_color_value, sample_colormap, Color3DSource};
 use crate::data::scope::AxisType;
 use crate::data::scope::LegendPosition;
 use crate::data::scope::ScopeData;
@@ -15,6 +17,123 @@ use crate::events::EventController;
 use crate::icons::{
     ICON_IMAGE, ICON_PAUSE, ICON_PLAY_ARROW, ICON_SEARCH, ICON_SWAP_HORIZ, ICON_SWAP_VERT,
 };
+
+fn scalar_color_value(
+    source: &Color3DSource,
+    traces: &TracesCollection,
+    time: f64,
+    z: f64,
+) -> Option<f64> {
+    match source {
+        Color3DSource::Fixed => None,
+        Color3DSource::Z => Some(z),
+        Color3DSource::Time => Some(time),
+        Color3DSource::Constant(v) => Some(*v),
+        Color3DSource::Trace(name) => {
+            let pts = traces.get_points_ref(name, false)?;
+            if pts.is_empty() {
+                return None;
+            }
+            let mut lo = 0usize;
+            let mut hi = pts.len();
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                if pts.get(mid)?[0] <= time {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            if lo == 0 {
+                None
+            } else {
+                pts.get(lo - 1).map(|p| p[1])
+            }
+        }
+        Color3DSource::Expression(_) => None,
+    }
+}
+
+fn color_with_alpha(color: Color32, alpha: f32) -> Color32 {
+    Color32::from_rgba_unmultiplied(
+        color.r(),
+        color.g(),
+        color.b(),
+        (color.a() as f32 * alpha.clamp(0.0, 1.0)) as u8,
+    )
+}
+
+/// Paint a polyline with per-vertex scalar colors and optional age fading.
+/// `egui_plot::Line` supports only one color per item, so scalar-mapped rows
+/// are emitted as one mesh while keeping the fixed-color fast path unchanged.
+#[allow(clippy::too_many_arguments)]
+fn paint_scalar_polyline(
+    plot_ui: &mut egui_plot::PlotUi<'_>,
+    pts: &[[f64; 2]],
+    raw_times: &[f64],
+    scalar_values: &[f64],
+    data: &ScopeData,
+    fixed_color: Color32,
+    width: f32,
+) {
+    if pts.len() < 2 {
+        return;
+    }
+    let newest = raw_times.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let transform = plot_ui.transform();
+    let response = plot_ui.response();
+    let painter = response
+        .ctx
+        .layer_painter(response.layer_id)
+        .with_clip_rect(*transform.frame());
+    let mut mesh = Mesh::default();
+    let push_vertex = |mesh: &mut Mesh, pos: egui::Pos2, color: Color32| -> u32 {
+        let idx = mesh.vertices.len() as u32;
+        mesh.vertices.push(Vertex {
+            pos,
+            uv: WHITE_UV,
+            color,
+        });
+        idx
+    };
+    let mut prev: Option<(egui::Pos2, Color32)> = None;
+    for (i, p) in pts.iter().copied().enumerate() {
+        if !p[0].is_finite() || !p[1].is_finite() {
+            prev = None;
+            continue;
+        }
+        let pos = transform.position_from_point(&egui_plot::PlotPoint::new(p[0], p[1]));
+        let mut color = scalar_values
+            .get(i)
+            .and_then(|v| normalize_color_value(*v, &data.color_axis))
+            .map(|x| sample_colormap(data.color_axis.colormap, x))
+            .unwrap_or(fixed_color);
+        if data.x_axis.fade_seconds > 0.0 {
+            let age = newest - raw_times.get(i).copied().unwrap_or(newest);
+            color = color_with_alpha(
+                color,
+                (1.0 - age / data.x_axis.fade_seconds).clamp(0.0, 1.0) as f32,
+            );
+        }
+        if let Some((pa, ca)) = prev {
+            let delta = pos - pa;
+            let len2 = delta.x * delta.x + delta.y * delta.y;
+            if len2 > 1e-8 {
+                let inv_len = 1.0 / len2.sqrt();
+                let n = egui::vec2(-delta.y * inv_len, delta.x * inv_len) * (width.max(0.5) * 0.5);
+                let i0 = push_vertex(&mut mesh, pa + n, ca);
+                let i1 = push_vertex(&mut mesh, pa - n, ca);
+                let i2 = push_vertex(&mut mesh, pos - n, color);
+                let i3 = push_vertex(&mut mesh, pos + n, color);
+                mesh.indices.extend_from_slice(&[i0, i1, i2, i0, i2, i3]);
+            }
+        }
+        prev = Some((pos, color));
+    }
+    if !mesh.indices.is_empty() {
+        painter.add(egui::Shape::mesh(mesh));
+    }
+}
 
 /// Lightweight snapshot of scope settings for change detection (undo tracking).
 /// Bounds are only included when auto-fit is OFF, so auto-fit axis changes
@@ -728,6 +847,23 @@ impl ScopePanel {
             });
         }
 
+        ui.horizontal(|ui| {
+            ui.label("Fade s:");
+            if ui
+                .add(
+                    egui::DragValue::new(&mut self.data.x_axis.fade_seconds)
+                        .range(0.0..=3600.0)
+                        .speed(0.1),
+                )
+                .on_hover_text(
+                    "Fade time-dependent history over this many seconds; 0 disables fading",
+                )
+                .changed()
+            {
+                self.data.x_axis.fade_seconds = self.data.x_axis.fade_seconds.max(0.0);
+            }
+        });
+
         ui.separator();
 
         // Y controls
@@ -899,6 +1035,39 @@ impl ScopePanel {
                         .changed()
                 {
                     self.data.scene3d_cache = None;
+                }
+            });
+        }
+
+        if matches!(
+            self.data.scope_type,
+            ScopeType::TimeScope | ScopeType::XYScope
+        ) {
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.strong("Color");
+                ui.label("Min:");
+                let r1 =
+                    ui.add(egui::DragValue::new(&mut self.data.color_axis.bounds.0).speed(0.1));
+                ui.label("Max:");
+                let r2 =
+                    ui.add(egui::DragValue::new(&mut self.data.color_axis.bounds.1).speed(0.1));
+                if r1.changed() || r2.changed() {
+                    self.data.color_axis.auto_fit = false;
+                }
+                if ui
+                    .button("Fit Color")
+                    .on_hover_text("Fit scalar colors for time/XY rows")
+                    .clicked()
+                {
+                    self.data.fit_color_axis_once_2d(traces);
+                    ui.close();
+                }
+                if ui
+                    .checkbox(&mut self.data.color_axis.auto_fit, "Auto Fit Color")
+                    .changed()
+                {
+                    ui.close();
                 }
             });
         }
@@ -1413,7 +1582,7 @@ impl ScopePanel {
         )> = Vec::new();
         if self.data.scope_type == ScopeType::XYScope && !self.data.xy_pairs.is_empty() {
             const TOL: f64 = 1e-9;
-            for (x_name, y_name, pair_look) in self.data.xy_pairs.iter() {
+            for (x_name, y_name, pair_look, _pair_color) in self.data.xy_pairs.iter() {
                 let (Some(x_name), Some(y_name)) = (x_name, y_name) else {
                     continue;
                 };
@@ -1952,62 +2121,320 @@ impl ScopePanel {
             if self.data.scope_type == ScopeType::XYScope && !self.data.xy_pairs.is_empty() {
                 let tol = 1e-9_f64;
                 let pairs = self.data.xy_pairs.clone();
-                for (x_name, y_name, pair_look) in pairs.into_iter() {
-                    let (Some(x_name), Some(y_name)) = (x_name, y_name) else {
-                        continue;
-                    };
-                    let (Some(x_tr), Some(y_tr)) =
-                        (traces.get_trace(&x_name), traces.get_trace(&y_name))
-                    else {
-                        continue;
-                    };
-                    let x_pts = traces.get_points_ref(&x_name, self.data.paused);
-                    let y_pts = traces.get_points_ref(&y_name, self.data.paused);
-                    let (Some(x_pts), Some(y_pts)) = (x_pts, y_pts) else {
-                        continue;
-                    };
-
+                for (x_name, y_name, pair_look, pair_color) in pairs.into_iter() {
+                    let x_axis_name = TraceRef::new("x");
+                    let y_axis_name = TraceRef::new("y");
+                    let x_key = x_name.as_ref().unwrap_or(&x_axis_name);
+                    let y_key = y_name.as_ref().unwrap_or(&y_axis_name);
                     let mut derived: Vec<[f64; 2]> = Vec::new();
-                    let mut i = 0usize;
-                    let mut j = 0usize;
-                    while i < x_pts.len() && j < y_pts.len() {
-                        let tx = x_pts[i][0];
-                        let ty = y_pts[j][0];
-                        let dt = tx - ty;
-                        if dt.abs() <= tol {
-                            let x_lin = x_pts[i][1] + x_tr.offset;
-                            let y_lin = y_pts[j][1] + y_tr.offset;
-                            let y = if self.data.y_axis.log_scale {
-                                if y_lin > 0.0 {
-                                    y_lin.log10()
-                                } else {
-                                    f64::NAN
-                                }
+                    let mut raw_times: Vec<f64> = Vec::new();
+                    let mut raw_values: Vec<f64> = Vec::new();
+                    let mut info_text = String::new();
+
+                    let x_transform = |x_lin: f64| {
+                        if self.data.x_axis.log_scale {
+                            if x_lin > 0.0 {
+                                x_lin.log10()
                             } else {
-                                y_lin
-                            };
-                            let x = if self.data.x_axis.log_scale {
-                                if x_lin > 0.0 {
-                                    x_lin.log10()
-                                } else {
-                                    f64::NAN
-                                }
-                            } else {
-                                x_lin
-                            };
-                            derived.push([x, y]);
-                            i += 1;
-                            j += 1;
-                        } else if dt < 0.0 {
-                            i += 1;
+                                f64::NAN
+                            }
                         } else {
-                            j += 1;
+                            x_lin
+                        }
+                    };
+                    let y_transform = |y_lin: f64| {
+                        if self.data.y_axis.log_scale {
+                            if y_lin > 0.0 {
+                                y_lin.log10()
+                            } else {
+                                f64::NAN
+                            }
+                        } else {
+                            y_lin
+                        }
+                    };
+                    let push_point = |derived: &mut Vec<[f64; 2]>,
+                                      raw_times: &mut Vec<f64>,
+                                      raw_values: &mut Vec<f64>,
+                                      x_lin: f64,
+                                      y_lin: f64,
+                                      time: f64| {
+                        derived.push([x_transform(x_lin), y_transform(y_lin)]);
+                        raw_times.push(time);
+                        raw_values.push(y_lin);
+                    };
+                    let push_break =
+                        |derived: &mut Vec<[f64; 2]>,
+                         raw_times: &mut Vec<f64>,
+                         raw_values: &mut Vec<f64>| {
+                            derived.push([f64::NAN, f64::NAN]);
+                            raw_times.push(f64::NAN);
+                            raw_values.push(f64::NAN);
+                        };
+                    let x_intervals: Vec<(f64, f64)> = traces
+                        .global_axes
+                        .get(&crate::data::axis1d::GlobalAxis::X)
+                        .map(|axis| {
+                            axis.intervals
+                                .iter()
+                                .map(|interval| (interval.min, interval.max))
+                                .collect()
+                        })
+                        .filter(|intervals: &Vec<(f64, f64)>| !intervals.is_empty())
+                        .unwrap_or_else(|| vec![self.data.x_axis.bounds]);
+                    let y_intervals: Vec<(f64, f64)> = traces
+                        .global_axes
+                        .get(&crate::data::axis1d::GlobalAxis::Y)
+                        .map(|axis| {
+                            axis.intervals
+                                .iter()
+                                .map(|interval| (interval.min, interval.max))
+                                .collect()
+                        })
+                        .filter(|intervals: &Vec<(f64, f64)>| !intervals.is_empty())
+                        .unwrap_or_else(|| vec![self.data.y_axis.bounds]);
+
+                    match (&x_name, &y_name) {
+                        (Some(x_name), Some(y_name)) => {
+                            let (Some(x_tr), Some(y_tr)) =
+                                (traces.get_trace(x_name), traces.get_trace(y_name))
+                            else {
+                                continue;
+                            };
+                            let x_pts = traces.get_points_ref(x_name, self.data.paused);
+                            let y_pts = traces.get_points_ref(y_name, self.data.paused);
+                            let (Some(x_pts), Some(y_pts)) = (x_pts, y_pts) else {
+                                continue;
+                            };
+                            info_text = y_tr.info.clone();
+                            let mut i = 0usize;
+                            let mut j = 0usize;
+                            while i < x_pts.len() && j < y_pts.len() {
+                                let tx = x_pts[i][0];
+                                let ty = y_pts[j][0];
+                                let dt = tx - ty;
+                                if dt.abs() <= tol {
+                                    push_point(
+                                        &mut derived,
+                                        &mut raw_times,
+                                        &mut raw_values,
+                                        x_pts[i][1] + x_tr.offset,
+                                        y_pts[j][1] + y_tr.offset,
+                                        tx,
+                                    );
+                                    i += 1;
+                                    j += 1;
+                                } else if dt < 0.0 {
+                                    i += 1;
+                                } else {
+                                    j += 1;
+                                }
+                            }
+                        }
+                        (None, Some(y_name)) => {
+                            let Some(y_tr) = traces.get_trace(y_name) else {
+                                continue;
+                            };
+                            let Some(y_pts) = traces.get_points_ref(y_name, self.data.paused)
+                            else {
+                                continue;
+                            };
+                            if y_pts.is_empty() {
+                                continue;
+                            }
+                            info_text = y_tr.info.clone();
+                            let dep = traces
+                                .axis_dependencies
+                                .get(y_name)
+                                .copied()
+                                .unwrap_or_default();
+                            let newest = y_pts.back().map(|p| p[0]).unwrap_or(0.0);
+                            if dep.x {
+                                // Axis-dependent math outputs are already sampled on the
+                                // independent x coordinate: their point x-coordinate is x,
+                                // not a timestamp. Split disjoint multi-interval ranges.
+                                let axis =
+                                    traces.global_axes.get(&crate::data::axis1d::GlobalAxis::X);
+                                for (idx, p) in y_pts.iter().enumerate() {
+                                    if idx > 0
+                                        && axis.is_some_and(|axis| {
+                                            idx < axis.samples.len()
+                                                && !axis.same_interval(idx - 1, idx)
+                                        })
+                                    {
+                                        push_break(&mut derived, &mut raw_times, &mut raw_values);
+                                    }
+                                    push_point(
+                                        &mut derived,
+                                        &mut raw_times,
+                                        &mut raw_values,
+                                        p[0],
+                                        p[1] + y_tr.offset,
+                                        newest,
+                                    );
+                                }
+                            } else {
+                                // A time-only row on the independent x axis is a horizontal
+                                // line. Retain samples from the configured fade window and
+                                // draw newer lines over the older ghosts.
+                                let fade = self.data.x_axis.fade_seconds;
+                                let cutoff = if fade > 0.0 { newest - fade } else { newest };
+                                let mut selected: Vec<(f64, f64)> = y_pts
+                                    .iter()
+                                    .filter(|p| p[0] >= cutoff - 1e-12)
+                                    .map(|p| (p[0], p[1] + y_tr.offset))
+                                    .collect();
+                                if selected.is_empty() {
+                                    if let Some(p) = y_pts.back() {
+                                        selected.push((p[0], p[1] + y_tr.offset));
+                                    }
+                                }
+                                let stride = (selected.len() / 160).max(1);
+                                for (idx, (time, value)) in selected.iter().copied().enumerate() {
+                                    if !idx.is_multiple_of(stride) && idx + 1 != selected.len() {
+                                        continue;
+                                    }
+                                    for (lo, hi) in &x_intervals {
+                                        push_point(
+                                            &mut derived,
+                                            &mut raw_times,
+                                            &mut raw_values,
+                                            *lo,
+                                            value,
+                                            time,
+                                        );
+                                        push_point(
+                                            &mut derived,
+                                            &mut raw_times,
+                                            &mut raw_values,
+                                            *hi,
+                                            value,
+                                            time,
+                                        );
+                                        push_break(&mut derived, &mut raw_times, &mut raw_values);
+                                    }
+                                }
+                            }
+                        }
+                        (Some(x_name), None) => {
+                            let Some(x_tr) = traces.get_trace(x_name) else {
+                                continue;
+                            };
+                            let Some(x_pts) = traces.get_points_ref(x_name, self.data.paused)
+                            else {
+                                continue;
+                            };
+                            if x_pts.is_empty() {
+                                continue;
+                            }
+                            info_text = x_tr.info.clone();
+                            let dep = traces
+                                .axis_dependencies
+                                .get(x_name)
+                                .copied()
+                                .unwrap_or_default();
+                            let newest = x_pts.back().map(|p| p[0]).unwrap_or(0.0);
+                            if dep.y {
+                                let axis =
+                                    traces.global_axes.get(&crate::data::axis1d::GlobalAxis::Y);
+                                for (idx, p) in x_pts.iter().enumerate() {
+                                    if idx > 0
+                                        && axis.is_some_and(|axis| {
+                                            idx < axis.samples.len()
+                                                && !axis.same_interval(idx - 1, idx)
+                                        })
+                                    {
+                                        push_break(&mut derived, &mut raw_times, &mut raw_values);
+                                    }
+                                    push_point(
+                                        &mut derived,
+                                        &mut raw_times,
+                                        &mut raw_values,
+                                        p[1] + x_tr.offset,
+                                        p[0],
+                                        newest,
+                                    );
+                                }
+                            } else {
+                                let fade = self
+                                    .data
+                                    .y_axis
+                                    .fade_seconds
+                                    .max(self.data.x_axis.fade_seconds);
+                                let cutoff = if fade > 0.0 { newest - fade } else { newest };
+                                let selected: Vec<(f64, f64)> = x_pts
+                                    .iter()
+                                    .filter(|p| p[0] >= cutoff - 1e-12)
+                                    .map(|p| (p[0], p[1] + x_tr.offset))
+                                    .collect();
+                                let stride = (selected.len() / 160).max(1);
+                                for (idx, (time, value)) in selected.iter().copied().enumerate() {
+                                    if !idx.is_multiple_of(stride) && idx + 1 != selected.len() {
+                                        continue;
+                                    }
+                                    for (lo, hi) in &y_intervals {
+                                        push_point(
+                                            &mut derived,
+                                            &mut raw_times,
+                                            &mut raw_values,
+                                            value,
+                                            *lo,
+                                            time,
+                                        );
+                                        push_point(
+                                            &mut derived,
+                                            &mut raw_times,
+                                            &mut raw_values,
+                                            value,
+                                            *hi,
+                                            time,
+                                        );
+                                        push_break(&mut derived, &mut raw_times, &mut raw_values);
+                                    }
+                                }
+                            }
+                        }
+                        (None, None) => {
+                            // Explicitly show the axis identity row as y=x. In practice
+                            // rows are normally created by dropping a dependent trace,
+                            // but this makes the default visible and editable.
+                            for (lo, hi) in &x_intervals {
+                                push_point(
+                                    &mut derived,
+                                    &mut raw_times,
+                                    &mut raw_values,
+                                    *lo,
+                                    *lo,
+                                    0.0,
+                                );
+                                push_point(
+                                    &mut derived,
+                                    &mut raw_times,
+                                    &mut raw_values,
+                                    *hi,
+                                    *hi,
+                                    0.0,
+                                );
+                                push_break(&mut derived, &mut raw_times, &mut raw_values);
+                            }
                         }
                     }
 
                     if derived.is_empty() {
                         continue;
                     }
+                    let scalar_values: Vec<f64> = if matches!(pair_color, Color3DSource::Fixed) {
+                        Vec::new()
+                    } else {
+                        raw_times
+                            .iter()
+                            .zip(raw_values.iter())
+                            .map(|(time, value)| {
+                                scalar_color_value(&pair_color, traces, *time, *value)
+                                    .unwrap_or(f64::NAN)
+                            })
+                            .collect()
+                    };
 
                     // Use per-pair style.
                     let mut color = pair_look.color;
@@ -2017,12 +2444,12 @@ impl ScopePanel {
                     let legend_label = xy_pair_legend_label(
                         self.data.show_info_in_legend,
                         traces,
-                        &x_name,
-                        &y_name,
-                        &y_tr.info,
+                        x_key,
+                        y_key,
+                        &info_text,
                     );
                     // Canonical item id, independent of display aliases.
-                    let pair_id = crate::panels::scope_legend::xy_pair_item_id(&x_name, &y_name);
+                    let pair_id = crate::panels::scope_legend::xy_pair_item_id(x_key, y_key);
                     legend_entries.push(crate::panels::scope_legend::LegendEntryData {
                         id: pair_id,
                         label: legend_label.clone(),
@@ -2033,7 +2460,8 @@ impl ScopePanel {
 
                     if let Some(hov) = &traces.hover_trace {
                         // Hover on either trace highlights this pair.
-                        let is_pair_hover = hov.contains(&x_name) || hov.contains(&y_name);
+                        let is_pair_hover = x_name.as_ref().is_some_and(|name| hov.contains(name))
+                            || y_name.as_ref().is_some_and(|name| hov.contains(name));
                         if !is_pair_hover {
                             color = Color32::from_rgba_unmultiplied(
                                 color.r(),
@@ -2047,14 +2475,26 @@ impl ScopePanel {
                     }
 
                     if !volcano_ok {
-                        plot_ui.line(
-                            Line::new(legend_label.clone(), derived.clone())
-                                .id(pair_id)
-                                .name(legend_label.clone())
-                                .color(color)
-                                .width(width)
-                                .style(style),
-                        );
+                        if !scalar_values.is_empty() || self.data.x_axis.fade_seconds > 0.0 {
+                            paint_scalar_polyline(
+                                plot_ui,
+                                &derived,
+                                &raw_times,
+                                &scalar_values,
+                                &self.data,
+                                color,
+                                width,
+                            );
+                        } else {
+                            plot_ui.line(
+                                Line::new(legend_label.clone(), derived.clone())
+                                    .id(pair_id)
+                                    .name(legend_label.clone())
+                                    .color(color)
+                                    .width(width)
+                                    .style(style),
+                            );
+                        }
                     }
 
                     let highlight_newest = pair_look.highlight_newest_point;
@@ -2263,8 +2703,10 @@ impl ScopePanel {
                             continue; // handled above
                         }
                     };
+                    let raw_times: Vec<f64> = shown_pts.iter().map(|p| p[0]).collect();
+                    let raw_values: Vec<f64> = shown_pts.iter().map(|p| p[1] + offset).collect();
                     let pts_vec: Vec<[f64; 2]> = shown_pts
-                        .into_iter()
+                        .iter()
                         .map(|p| {
                             let y_lin = p[1] + offset;
                             let y = if self.data.y_axis.log_scale {
@@ -2288,6 +2730,19 @@ impl ScopePanel {
                             [x, y]
                         })
                         .collect();
+                    let color_source = self.data.time_colors.get(name).cloned().unwrap_or_default();
+                    let scalar_values: Vec<f64> = if matches!(color_source, Color3DSource::Fixed) {
+                        Vec::new()
+                    } else {
+                        raw_times
+                            .iter()
+                            .zip(raw_values.iter())
+                            .map(|(time, value)| {
+                                scalar_color_value(&color_source, traces, *time, *value)
+                                    .unwrap_or(f64::NAN)
+                            })
+                            .collect()
+                    };
                     let mut color = base_color;
                     let mut width: f32 = base_width.max(0.1);
                     if let Some(hov) = &traces.hover_trace {
@@ -2319,7 +2774,19 @@ impl ScopePanel {
                         parent: None,
                     });
                     if !volcano_ok {
-                        plot_ui.line(line);
+                        if !scalar_values.is_empty() || self.data.x_axis.fade_seconds > 0.0 {
+                            paint_scalar_polyline(
+                                plot_ui,
+                                &pts_vec,
+                                &raw_times,
+                                &scalar_values,
+                                &self.data,
+                                color,
+                                width,
+                            );
+                        } else {
+                            plot_ui.line(line);
+                        }
                     }
 
                     // Optional point markers for each datapoint
@@ -2593,7 +3060,7 @@ impl ScopePanel {
                 let is_xy = self.data.scope_type == ScopeType::XYScope;
                 for item in payload.items.iter() {
                     match item {
-                        super::scope_settings_ui::DragItem::XyPair { x, y, look } => {
+                        super::scope_settings_ui::DragItem::XyPair { x, y, look, color } => {
                             let members: Vec<_> =
                                 [x.clone(), y.clone()].into_iter().flatten().collect();
                             if self.data.scope_type.is_3d() {
@@ -2603,15 +3070,18 @@ impl ScopePanel {
                             }
                             if is_xy {
                                 // Skip pairs whose members are already present.
-                                let exists = self.data.xy_pairs.iter().any(|(px, py, _)| {
+                                let exists = self.data.xy_pairs.iter().any(|(px, py, _, _)| {
                                     members
                                         .iter()
                                         .any(|m| px.as_ref() == Some(m) || py.as_ref() == Some(m))
                                 });
                                 if !exists {
-                                    self.data
-                                        .xy_pairs
-                                        .push((x.clone(), y.clone(), look.clone()));
+                                    self.data.xy_pairs.push((
+                                        x.clone(),
+                                        y.clone(),
+                                        look.clone(),
+                                        color.clone(),
+                                    ));
                                 }
                             }
                             for m in members {
@@ -2642,7 +3112,7 @@ impl ScopePanel {
                                 // Complete the last incomplete pair if there is
                                 // one, else append a new half-empty pair row.
                                 let mut placed = false;
-                                if let Some((px, py, _)) = self.data.xy_pairs.iter_mut().last() {
+                                if let Some((px, py, _, _)) = self.data.xy_pairs.iter_mut().last() {
                                     if px.is_some() ^ py.is_some() {
                                         if px.is_none() {
                                             *px = Some(trace.clone());
@@ -2654,7 +3124,12 @@ impl ScopePanel {
                                 }
                                 if !placed {
                                     let look = TraceLook::default();
-                                    self.data.xy_pairs.push((Some(trace.clone()), None, look));
+                                    self.data.xy_pairs.push((
+                                        Some(trace.clone()),
+                                        None,
+                                        look,
+                                        crate::data::scene3d::Color3DSource::Fixed,
+                                    ));
                                 }
                             } else if self.data.scope_type.is_3d() {
                                 // Use the same automatic XYZ row filling as external
@@ -2714,7 +3189,7 @@ impl ScopePanel {
                     .map(|m| m.hidden_items.iter().copied().collect())
                     .unwrap_or_else(|| self.data.legend_hidden_items.clone());
             if self.data.scope_type == ScopeType::XYScope && !self.data.xy_pairs.is_empty() {
-                for (x_name, y_name, pair_look) in self.data.xy_pairs.iter_mut() {
+                for (x_name, y_name, pair_look, _pair_color) in self.data.xy_pairs.iter_mut() {
                     let (Some(x_name), Some(y_name)) = (x_name.as_ref(), y_name.as_ref()) else {
                         continue;
                     };
@@ -3135,7 +3610,7 @@ fn volcano_nearest(
     };
     if data.scope_type == ScopeType::XYScope && !data.xy_pairs.is_empty() {
         const TOL: f64 = 1e-9;
-        for (xn, yn, pl) in data.xy_pairs.iter() {
+        for (xn, yn, pl, color_source) in data.xy_pairs.iter() {
             let (Some(xn), Some(yn)) = (xn, yn) else {
                 continue;
             };

@@ -167,6 +167,10 @@ pub struct TracesCollection {
     /// override the adaptive default manually; the highest request wins so one
     /// cached grid can serve all consumers.
     pub math_grid_resolution: usize,
+    /// Transitive global-axis dependencies of generated math traces. Ordinary
+    /// streamed traces deliberately have no entry and are therefore treated as
+    /// time-series-like by scope row classification.
+    pub axis_dependencies: HashMap<TraceRef, crate::data::math::AxisDependency>,
 }
 
 impl Default for TracesCollection {
@@ -190,6 +194,7 @@ impl Default for TracesCollection {
             math_grid_generation: 0,
             math_grids: HashMap::new(),
             math_grid_resolution: crate::data::math_grid::AUTO_GRID_AXIS_SAMPLES,
+            axis_dependencies: HashMap::new(),
         }
     }
 }

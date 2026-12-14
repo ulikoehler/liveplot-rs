@@ -626,7 +626,7 @@ impl LivePlotPanel {
                 std::collections::HashSet::new();
             for s in data.scope_data.iter() {
                 assigned.extend(s.trace_order.iter().cloned());
-                for (x, y, _) in s.xy_pairs.iter() {
+                for (x, y, _, _) in s.xy_pairs.iter() {
                     assigned.extend(x.iter().cloned());
                     assigned.extend(y.iter().cloned());
                 }

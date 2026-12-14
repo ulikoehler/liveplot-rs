@@ -61,6 +61,8 @@ pub struct AxisSettingsSerde {
     pub always_scientific: bool,
     #[serde(default)]
     pub show_label: bool,
+    #[serde(default)]
+    pub fade_seconds: f64,
 }
 
 impl From<&AxisSettings> for AxisSettingsSerde {
@@ -111,6 +113,7 @@ impl From<&AxisSettings> for AxisSettingsSerde {
             scientific_max_exp,
             always_scientific,
             show_label: a.show_label,
+            fade_seconds: a.fade_seconds,
         }
     }
 }
@@ -124,6 +127,7 @@ impl AxisSettingsSerde {
         a.bounds = (self.bounds[0], self.bounds[1]);
         a.auto_fit = self.auto_fit;
         a.keep_max_fit = self.keep_max_fit;
+        a.fade_seconds = self.fade_seconds.max(0.0);
         match self.axis_type.as_str() {
             "time" => {
                 let fmt = if let Some(tf) = &self.time_format {
@@ -498,15 +502,22 @@ impl From<Axis3DSourceSerde> for Axis3DSource {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Color3DSourceSerde {
+    #[default]
     Fixed,
     Z,
     Time,
-    Trace { trace: String },
-    Constant { value: f64 },
-    Expression { expression: String },
+    Trace {
+        trace: String,
+    },
+    Constant {
+        value: f64,
+    },
+    Expression {
+        expression: String,
+    },
 }
 
 impl From<&Color3DSource> for Color3DSourceSerde {
@@ -750,6 +761,14 @@ pub struct XYPairSerde {
     pub x: Option<String>,
     pub y: Option<String>,
     pub look: TraceLookSerde,
+    #[serde(default)]
+    pub color: Color3DSourceSerde,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TraceColorSerde {
+    pub trace: String,
+    pub color: Color3DSourceSerde,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -814,6 +833,9 @@ pub struct ScopeStateSerde {
     /// Ordered list of trace names assigned to this scope (time-scope mode).
     #[serde(default)]
     pub trace_order: Vec<String>,
+    /// Optional scalar color bindings for time-scope rows.
+    #[serde(default)]
+    pub time_colors: Vec<TraceColorSerde>,
     /// XY pair assignments (xy-scope mode).
     #[serde(default)]
     pub xy_pairs: Vec<XYPairSerde>,
@@ -854,13 +876,22 @@ impl From<&ScopeData> for ScopeStateSerde {
             id: Some(s.id),
             name: Some(s.name.clone()),
             trace_order: s.trace_order.iter().map(|t| t.0.clone()).collect(),
+            time_colors: s
+                .time_colors
+                .iter()
+                .map(|(trace, color)| TraceColorSerde {
+                    trace: trace.0.clone(),
+                    color: Color3DSourceSerde::from(color),
+                })
+                .collect(),
             xy_pairs: s
                 .xy_pairs
                 .iter()
-                .map(|(x, y, look)| XYPairSerde {
+                .map(|(x, y, look, color)| XYPairSerde {
                     x: x.as_ref().map(|t| t.0.clone()),
                     y: y.as_ref().map(|t| t.0.clone()),
                     look: TraceLookSerde::from(look),
+                    color: Color3DSourceSerde::from(color),
                 })
                 .collect(),
             pause_on_click: s.pause_on_click,
@@ -920,11 +951,23 @@ impl ScopeStateSerde {
         if !self.trace_order.is_empty() {
             scope.trace_order = self.trace_order.into_iter().map(TraceRef).collect();
         }
+        scope.time_colors = self
+            .time_colors
+            .into_iter()
+            .map(|entry| (TraceRef(entry.trace), Color3DSource::from(entry.color)))
+            .collect();
         if !self.xy_pairs.is_empty() {
             scope.xy_pairs = self
                 .xy_pairs
                 .into_iter()
-                .map(|p| (p.x.map(TraceRef), p.y.map(TraceRef), p.look.into_look()))
+                .map(|p| {
+                    (
+                        p.x.map(TraceRef),
+                        p.y.map(TraceRef),
+                        p.look.into_look(),
+                        Color3DSource::from(p.color),
+                    )
+                })
                 .collect();
         }
         scope.pause_on_click = self.pause_on_click;
@@ -1209,6 +1252,7 @@ impl Default for AppStateSerde {
                     scientific_max_exp: default_axis_scientific_max_exp(),
                     always_scientific: false,
                     show_label: false,
+                    fade_seconds: 0.0,
                 },
                 y_axis: AxisSettingsSerde {
                     unit: None,
@@ -1224,6 +1268,7 @@ impl Default for AppStateSerde {
                     scientific_max_exp: default_axis_scientific_max_exp(),
                     always_scientific: false,
                     show_label: false,
+                    fade_seconds: 0.0,
                 },
                 z_axis: None,
                 color_axis: None,
@@ -1243,6 +1288,7 @@ impl Default for AppStateSerde {
                 id: Some(0),
                 name: Some("Scope".to_string()),
                 trace_order: Vec::new(),
+                time_colors: Vec::new(),
                 xy_pairs: Vec::new(),
             }],
             scope_layout: None,
@@ -1547,6 +1593,7 @@ mod tests {
             x: Some("x-Scope 1".to_string()),
             y: Some("y-Scope 1".to_string()),
             look: TraceLookSerde::from(&TraceLook::default()),
+            color: Color3DSourceSerde::Fixed,
         }];
         let mut series = XyzSeriesSerde::from(&XyzSeriesBinding::default());
         series.x = Axis3DSourceSerde::Trace {

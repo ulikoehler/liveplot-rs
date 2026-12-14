@@ -24,6 +24,7 @@ fn setup_xy(bed: &mut TestBed) {
             Some(TraceRef("xs".into())),
             Some(TraceRef("ys".into())),
             Default::default(),
+            Default::default(),
         ));
     }
     steps(bed, 4);

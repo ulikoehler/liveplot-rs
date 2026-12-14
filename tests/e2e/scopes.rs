@@ -43,6 +43,7 @@ fn xy_scope_pairs_two_traces() {
             Some(TraceRef("xs".into())),
             Some(TraceRef("ys".into())),
             Default::default(),
+            Default::default(),
         ));
     }
     steps(&mut bed, 4);
@@ -463,7 +464,6 @@ fn rolling_xt_math_grid_uses_time_as_vertical_axis() {
     assert!((first[2] - (first[0] + first[1])).abs() < 1e-9);
 }
 
-
 #[test]
 fn xy_time_scope_has_fixed_time_x_and_no_spatial_x_axis() {
     use liveplot::data::scene3d::{build_scene_with_time_window, Axis3DSource, XyzSeriesBinding};
@@ -540,7 +540,6 @@ fn xy_time_scope_has_fixed_time_x_and_no_spatial_x_axis() {
     assert_eq!(scope(&bed, 0).time_window, 1.5);
 }
 
-
 #[test]
 fn xyz_demo_style_scopes_arrange_vertically() {
     use liveplot::persistence::{ScopeLayoutDirectionSerde, ScopeLayoutNodeSerde};
@@ -582,13 +581,12 @@ fn xyz_settings_have_no_preset_buttons_or_advanced_row_groups() {
         .visible = true;
     steps(&mut bed, 3);
 
-    for absent in [
-        "Add XYZ series",
-        "Add XY-time series",
-        "advanced row 1",
-    ] {
+    for absent in ["Add XYZ series", "Add XY-time series", "advanced row 1"] {
         assert!(
-            bed.harness.query_all_by_label_contains(absent).next().is_none(),
+            bed.harness
+                .query_all_by_label_contains(absent)
+                .next()
+                .is_none(),
             "obsolete XYZ editor control still exists: {absent}"
         );
     }

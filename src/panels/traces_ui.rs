@@ -1,13 +1,13 @@
 use super::panel_trait::{Panel, PanelState};
 use crate::data::scope::ScopeType;
 use crate::data::{data::LivePlotData, traces::TraceRef};
-use eframe::egui;
-use egui::{Color32, Id, Ui};
 use crate::icons::{
     ICON_ADD, ICON_CALL_SPLIT, ICON_CLOSE, ICON_DELETE_SWEEP, ICON_DRAG_INDICATOR,
     ICON_EXPAND_LESS, ICON_EXPAND_MORE, ICON_PALETTE, ICON_STYLE, ICON_TRENDING_UP,
     ICON_VISIBILITY, ICON_VISIBILITY_OFF,
 };
+use eframe::egui;
+use egui::{Color32, Id, Ui};
 use egui_table::{HeaderRow as EgHeaderRow, Table, TableDelegate};
 
 use super::scope_settings_ui::{
@@ -209,10 +209,7 @@ impl Panel for TracesPanel {
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         if ui
-                                            .small_button(format!(
-                                                "{} Close",
-                                                ICON_CLOSE.codepoint
-                                            ))
+                                            .small_button(format!("{} Close", ICON_CLOSE.codepoint))
                                             .clicked()
                                         {
                                             self.look_editor_group = None;
@@ -227,9 +224,7 @@ impl Panel for TracesPanel {
                                 let volcano = data
                                     .scope_data
                                     .iter()
-                                    .find(|s| {
-                                        elements.iter().any(|e| s.trace_order.contains(e))
-                                    })
+                                    .find(|s| elements.iter().any(|e| s.trace_order.contains(e)))
                                     .is_some_and(|s| s.volcano_enabled);
                                 #[cfg(not(feature = "volcano"))]
                                 let volcano = false;
@@ -242,9 +237,8 @@ impl Panel for TracesPanel {
                             } else {
                                 // Seed the scratch from the first arrived
                                 // element so the group keeps its look.
-                                if let Some(first) = elements
-                                    .iter()
-                                    .find_map(|el| data.traces.get_trace(el))
+                                if let Some(first) =
+                                    elements.iter().find_map(|el| data.traces.get_trace(el))
                                 {
                                     self.group_look_scratch = Some(first.look.clone());
                                 } else {
@@ -286,25 +280,18 @@ impl Panel for TracesPanel {
                                 });
                                 ui.separator();
                                 #[cfg(feature = "volcano")]
-                                let volcano = data
-                                    .scope_data
-                                    .iter()
-                                    .any(|s| {
-                                        self.look_editor_multi
-                                            .iter()
-                                            .any(|t| s.trace_order.contains(t))
-                                            && s.volcano_enabled
-                                    });
+                                let volcano = data.scope_data.iter().any(|s| {
+                                    self.look_editor_multi
+                                        .iter()
+                                        .any(|t| s.trace_order.contains(t))
+                                        && s.volcano_enabled
+                                });
                                 #[cfg(not(feature = "volcano"))]
                                 let volcano = false;
                                 if let Some(scratch) = self.multi_look_scratch.as_mut() {
-                                    render_trace_look_editor_inner(
-                                        scratch, ui, true, volcano,
-                                    );
+                                    render_trace_look_editor_inner(scratch, ui, true, volcano);
                                     for t in self.look_editor_multi.clone() {
-                                        if let Some(tr) =
-                                            data.traces.get_trace_mut(&t)
-                                        {
+                                        if let Some(tr) = data.traces.get_trace_mut(&t) {
                                             tr.look = scratch.clone();
                                         }
                                     }
@@ -378,7 +365,9 @@ impl Panel for TracesPanel {
                                 let volcano = scope.volcano_enabled;
                                 #[cfg(not(feature = "volcano"))]
                                 let volcano = false;
-                                if let Some((_x, _y, look)) = scope.xy_pairs.get_mut(pair_idx) {
+                                if let Some((_x, _y, look, _color)) =
+                                    scope.xy_pairs.get_mut(pair_idx)
+                                {
                                     render_trace_look_editor_inner(look, ui, true, volcano);
                                 } else {
                                     ui.label("XY pair not found.");
@@ -1233,10 +1222,11 @@ impl Panel for TracesPanel {
                     s.id,
                     s.xy_pairs
                         .iter()
-                        .map(|(x, y, look)| crate::persistence::XYPairSerde {
+                        .map(|(x, y, look, color)| crate::persistence::XYPairSerde {
                             x: x.as_ref().map(|t| t.0.clone()),
                             y: y.as_ref().map(|t| t.0.clone()),
                             look: crate::persistence::TraceLookSerde::from(look),
+                            color: crate::persistence::Color3DSourceSerde::from(color),
                         })
                         .collect(),
                 )
