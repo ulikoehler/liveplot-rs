@@ -573,7 +573,13 @@ fn xyz_settings_have_no_preset_buttons_or_advanced_row_groups() {
     {
         let s = scope_mut(&mut bed, 0);
         s.scope_type = ScopeType::XYZScope;
-        s.xyz_series.push(Default::default());
+        s.xyz_series
+            .push(liveplot::data::scene3d::XyzSeriesBinding {
+                z: liveplot::data::scene3d::Axis3DSource::Trace(
+                    liveplot::data::traces::TraceRef::new("z-input"),
+                ),
+                ..Default::default()
+            });
     }
     find_panel_mut::<liveplot::panels::TracesPanel>(&mut bed)
         .unwrap()
@@ -581,7 +587,12 @@ fn xyz_settings_have_no_preset_buttons_or_advanced_row_groups() {
         .visible = true;
     steps(&mut bed, 3);
 
-    for absent in ["Add XYZ series", "Add XY-time series", "advanced row 1"] {
+    for absent in [
+        "Add XYZ series",
+        "Add XY-time series",
+        "advanced row 1",
+        "Label",
+    ] {
         assert!(
             bed.harness
                 .query_all_by_label_contains(absent)
@@ -590,6 +601,14 @@ fn xyz_settings_have_no_preset_buttons_or_advanced_row_groups() {
             "obsolete XYZ editor control still exists: {absent}"
         );
     }
+    assert!(
+        bed.harness
+            .query_all_by_label_contains("Auto")
+            .next()
+            .is_some(),
+        "XYZ row mode should be a visible Auto/Line/Surface combobox"
+    );
+
     let xy_time_node = bed
         .harness
         .query_all_by_label_contains("XY-time-Scope")
@@ -616,11 +635,58 @@ fn xyz_settings_have_no_preset_buttons_or_advanced_row_groups() {
         liveplot::data::scene3d::Axis3DSource::None
     ));
 
-    assert!(bed
-        .harness
-        .query_all_by_label_contains("Add row")
-        .next()
-        .is_some());
+    assert!(
+        bed.harness
+            .query_all_by_label_contains("Add row")
+            .next()
+            .is_none(),
+        "XYZ rows should be created by the end drop zone like time/XY rows"
+    );
+}
+
+/// Scalar-colored time traces use a custom per-vertex mesh rather than a
+/// single-color `egui_plot::Line`. This pixel regression proves that mesh is
+/// actually visible inside the plot; the transparent bounds/input item alone
+/// must not be enough to pass.
+#[test]
+fn scalar_colored_time_trace_pixels_inside_plot() {
+    let Some(mut bed) = make_wgpu_test_bed() else {
+        return;
+    };
+    feed_spec(&bed, "sig", &SignalSpec::sine(1.0), 2000, 100.0, 0.0);
+    {
+        let s = scope_mut(&mut bed, 0);
+        s.time_colors.insert(
+            TraceRef::new("sig"),
+            liveplot::data::scene3d::Color3DSource::Trace(TraceRef::new("sig")),
+        );
+    }
+    steps(&mut bed, 12);
+    let rect = scope(&bed, 0).last_plot_screen_rect.expect("plot rect");
+    let Ok(img) = bed.harness.render() else {
+        eprintln!("scalar color: render() unavailable — skipping");
+        return;
+    };
+    let (x0, y0) = (rect[0] as u32 + 5, rect[1] as u32 + 5);
+    let (x1, y1) = (
+        (rect[2] as u32).min(img.width() - 5),
+        (rect[3] as u32).min(img.height() - 5),
+    );
+    let mut colored = 0u32;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let p = img.get_pixel(x, y).0;
+            let mx = *p.iter().max().unwrap() as i32;
+            let mn = *p.iter().min().unwrap() as i32;
+            if mx - mn > 30 {
+                colored += 1;
+            }
+        }
+    }
+    assert!(
+        colored > 100,
+        "scalar-colored trace mesh must be visible, got {colored} colored pixels"
+    );
 }
 
 #[test]

@@ -19,6 +19,40 @@ pub fn make_test_bed() -> TestBed {
     make_test_bed_with(egui::vec2(W, H))
 }
 
+/// Optional wgpu-backed test bed for pixel-level rendering regressions.
+/// Returns `None` when no GPU adapter is available on the host.
+pub fn make_wgpu_test_bed() -> Option<TestBed> {
+    let (sink, rx) = channel_plot();
+    let panel = LivePlotPanel::new(rx);
+    let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        egui_kittest::Harness::builder()
+            .with_size(egui::vec2(W, H))
+            .wgpu()
+            .with_context_setup(|ctx| {
+                liveplot::icons::initialize(ctx);
+            })
+            .with_accessibility_check(false)
+            .with_step_dt(1.0 / 60.0)
+            .build_ui_state(
+                move |ui, panel| {
+                    panel.apply_controllers_embedded(ui.ctx());
+                    panel.update(ui);
+                },
+                panel,
+            )
+    }));
+    match built {
+        Ok(mut harness) => {
+            harness.step();
+            Some(TestBed { harness, sink })
+        }
+        Err(_) => {
+            eprintln!("wgpu test bed: no adapter — skipping pixel check");
+            None
+        }
+    }
+}
+
 pub fn make_test_bed_with(size: egui::Vec2) -> TestBed {
     let (sink, rx) = channel_plot();
     let panel = LivePlotPanel::new(rx);

@@ -1175,19 +1175,7 @@ pub fn render_xyz_scope(
     let font = egui::FontId::proportional(11.0);
     let text_color = ui.visuals().text_color();
 
-    if scene.lines.is_empty() && scene.surfaces.is_empty() {
-        painter.text(
-            rect.center(),
-            egui::Align2::CENTER_CENTER,
-            "No 3D data — configure XYZ series or math surfaces in scope settings",
-            egui::FontId::proportional(13.0),
-            text_color,
-        );
-        return XyzRenderOutput {
-            response,
-            pause_change: None,
-        };
-    }
+    let scene_empty = scene.lines.is_empty() && scene.surfaces.is_empty();
 
     let mut raw_bounds = scene_bounds_target.unwrap_or(([-1.0; 3], [1.0; 3]));
     if let Some(stable) = stable_bounds {
@@ -1404,7 +1392,30 @@ pub fn render_xyz_scope(
                 },
             );
 
-        if let Some(result) = legend_result {
+        if let Some(mut result) = legend_result {
+            if let Some(hovered_id) = result.hovered_item {
+                let secondary = ui.input(|i| i.pointer.secondary_clicked());
+                let pointer_pos = ui.input(|i| {
+                    i.pointer
+                        .latest_pos()
+                        .or_else(|| i.pointer.hover_pos())
+                        .or_else(|| i.pointer.interact_pos())
+                });
+                let inside_legend = result
+                    .rect
+                    .zip(pointer_pos)
+                    .is_some_and(|(rect, pos)| rect.contains(pos));
+                if secondary && inside_legend {
+                    let mut hidden: std::collections::HashSet<_> =
+                        result.hidden_items.iter().copied().collect();
+                    crate::panels::scope_legend::isolate_legend_entry(
+                        &legend_entries,
+                        hovered_id,
+                        &mut hidden,
+                    );
+                    result.hidden_items = hidden.into_iter().collect();
+                }
+            }
             let mut changed = false;
             for (idx, series) in data.xyz_series.iter_mut().enumerate() {
                 let visible = !result
@@ -1431,6 +1442,16 @@ pub fn render_xyz_scope(
     } else {
         data.legend_overlay_rect = None;
         data.legend_entry_count = 0;
+    }
+
+    if scene_empty {
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "No visible 3D data — enable a row in the legend or configure XYZ rows in scope settings",
+            egui::FontId::proportional(13.0),
+            text_color,
+        );
     }
 
     if data.color_axis.enabled && scene_has_color_bounds {

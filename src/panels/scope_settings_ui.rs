@@ -495,15 +495,21 @@ impl ScopeSettingsUiPanel {
             return;
         }
 
-        // Move semantics: a trace occupies only one XYZ cell. Clear all old
-        // occurrences before placing the payload copies in their new cells.
+        // Move semantics apply within one role, not across geometry and color.
+        // A trace may legitimately provide geometry in X/Y/Z and scalar color at
+        // the same time; dropping it into the color cell must therefore not make
+        // the geometric trace disappear (and vice versa).
         for series in series_list.iter_mut() {
-            for axis in [&mut series.x, &mut series.y, &mut series.z] {
-                if matches!(axis, Axis3DSource::Trace(t) if moved.contains(t)) {
-                    *axis = Axis3DSource::None;
+            if cell != XyzCell::Color {
+                for axis in [&mut series.x, &mut series.y, &mut series.z] {
+                    if matches!(axis, Axis3DSource::Trace(t) if moved.contains(t)) {
+                        *axis = Axis3DSource::None;
+                    }
                 }
             }
-            if matches!(&series.color, Color3DSource::Trace(t) if moved.contains(t)) {
+            if cell == XyzCell::Color
+                && matches!(&series.color, Color3DSource::Trace(t) if moved.contains(t))
+            {
                 series.color = Color3DSource::Fixed;
             }
         }
@@ -748,7 +754,7 @@ Right-click for time/index/constant sources",
     fn render_xyz_color_cell(
         ui: &mut Ui,
         id_salt: impl Hash + std::fmt::Debug,
-        scope_id: usize,
+        _scope_id: usize,
         color: &mut Color3DSource,
         width: f32,
         global_dragging: &mut Option<DragPayload>,
@@ -758,38 +764,37 @@ Right-click for time/index/constant sources",
     ) -> Option<DragPayload> {
         let mut dropped = None;
         let mut clear = false;
-        ui.allocate_ui(egui::vec2(width, 20.0), |ui| {
+        let allocated = ui.allocate_ui(egui::vec2(width, 20.0), |ui| {
             ui.set_width(width);
             match color.clone() {
                 Color3DSource::Trace(trace) => {
                     let trace_name = trace.0.clone();
                     ui.horizontal(|ui| {
-                        let resp = ui
-                            .add(
-                                egui::Label::new(
-                                    egui::RichText::new(trace_name.clone())
-                                        .color(trace_text_color(ui, traces_collection, &trace)),
-                                )
-                                .truncate()
-                                .show_tooltip_when_elided(true)
-                                .sense(egui::Sense::click_and_drag()),
-                            )
-                            .on_hover_text(format!(
-                                "{}
-Right-click for fixed/Z/time/constant coloring",
-                                trace_tooltip(traces_collection, &trace)
-                            ));
-                        resp.context_menu(|ui| {
-                            Self::xyz_color_context_menu(ui, color, changed);
-                        });
-                        if resp.drag_started() || resp.dragged() {
-                            *global_dragging = Some(DragPayload::single(
-                                TraceRef::new(trace_name.clone()),
-                                Some(scope_id),
-                            ));
-                            ui.output_mut(|o| o.cursor_icon = egui::CursorIcon::Grabbing);
-                            ui.ctx().request_repaint();
-                        }
+                        let combo_width = (ui.available_width() - 24.0).max(36.0);
+                        egui::ComboBox::from_id_salt(("xyz_color_mode", &id_salt))
+                            .selected_text(trace_name.clone())
+                            .width(combo_width)
+                            .show_ui(ui, |ui| {
+                                if ui.selectable_label(false, "Fixed series color").clicked() {
+                                    *color = Color3DSource::Fixed;
+                                    *changed = true;
+                                }
+                                if ui.selectable_label(false, "Value / Z coordinate").clicked() {
+                                    *color = Color3DSource::Z;
+                                    *changed = true;
+                                }
+                                if ui.selectable_label(false, "Time").clicked() {
+                                    *color = Color3DSource::Time;
+                                    *changed = true;
+                                }
+                                if ui.selectable_label(false, "Constant 0").clicked() {
+                                    *color = Color3DSource::Constant(0.0);
+                                    *changed = true;
+                                }
+                                ui.small("Drop another trace onto this cell to replace the scalar color trace");
+                            })
+                            .response
+                            .on_hover_text(trace_tooltip(traces_collection, &trace));
                         if ui
                             .small_button(ICON_DELETE.codepoint)
                             .on_hover_text("Use fixed series color")
@@ -800,62 +805,62 @@ Right-click for fixed/Z/time/constant coloring",
                     });
                 }
                 Color3DSource::Fixed => {
-                    let _id = Id::unique(("xyz_empty_color", id_salt));
-                    let h = if drag_active { 18.0 } else { 14.0 };
-                    let (rect, resp) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width(), h),
-                        egui::Sense::click(),
-                    );
+                    let resp = egui::ComboBox::from_id_salt(("xyz_color_mode", &id_salt))
+                        .selected_text("fixed")
+                        .width(ui.available_width())
+                        .show_ui(ui, |ui| {
+                            ui.small("Scalar color mode");
+                            if ui.selectable_label(true, "Fixed series color").clicked() {
+                                *color = Color3DSource::Fixed;
+                                *changed = true;
+                            }
+                            if ui.selectable_label(false, "Value / Z coordinate").clicked() {
+                                *color = Color3DSource::Z;
+                                *changed = true;
+                            }
+                            if ui.selectable_label(false, "Time").clicked() {
+                                *color = Color3DSource::Time;
+                                *changed = true;
+                            }
+                            if ui.selectable_label(false, "Constant 0").clicked() {
+                                *color = Color3DSource::Constant(0.0);
+                                *changed = true;
+                            }
+                            ui.small("Drop a trace onto this cell for scalar trace coloring");
+                        })
+                        .response
+                        .on_hover_text(
+                            "Fixed series color. Choose a scalar color mode or drop a trace here.",
+                        );
                     resp.context_menu(|ui| {
                         Self::xyz_color_context_menu(ui, color, changed);
                     });
-                    let visuals = ui.visuals();
-                    let stroke = visuals.widgets.inactive.bg_stroke;
-                    ui.painter().rect_stroke(
-                        rect.shrink(1.0),
-                        egui::CornerRadius::same(2),
-                        stroke,
-                        egui::StrokeKind::Inside,
-                    );
-                    ui.painter().text(
-                        rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "fixed / drop",
-                        egui::FontId::proportional(11.0),
-                        visuals.text_color(),
-                    );
-                    if let Some(pointer) = ui.ctx().pointer_latest_pos() {
-                        if drag_active && rect.contains(pointer) {
-                            ui.painter().rect_filled(
-                                rect.shrink2(egui::Vec2::splat(1.0)),
-                                egui::CornerRadius::same(2),
-                                visuals.selection.bg_fill,
-                            );
-                            ui.painter().text(
-                                rect.center(),
-                                egui::Align2::CENTER_CENTER,
-                                "Drop color trace",
-                                egui::FontId::proportional(12.0),
-                                visuals.strong_text_color(),
-                            );
-                            ui.ctx().request_repaint();
-                            if let Some(payload) = global_dragging.as_ref() {
-                                if ui.input(|i| i.pointer.any_released()) {
-                                    dropped = Some(payload.clone());
-                                    *global_dragging = None;
-                                }
-                            }
-                        }
-                    }
                 }
                 special => {
                     ui.horizontal(|ui| {
-                        let resp = ui
-                            .label(Self::color3d_to_text(&special))
-                            .on_hover_text("Right-click to change the color source");
-                        resp.context_menu(|ui| {
-                            Self::xyz_color_context_menu(ui, color, changed);
-                        });
+                        let combo_width = (ui.available_width() - 24.0).max(36.0);
+                        egui::ComboBox::from_id_salt(("xyz_color_mode", &id_salt))
+                            .selected_text(Self::color3d_to_text(&special))
+                            .width(combo_width)
+                            .show_ui(ui, |ui| {
+                                if ui.selectable_label(false, "Fixed series color").clicked() {
+                                    *color = Color3DSource::Fixed;
+                                    *changed = true;
+                                }
+                                if ui.selectable_label(matches!(special, Color3DSource::Z), "Value / Z coordinate").clicked() {
+                                    *color = Color3DSource::Z;
+                                    *changed = true;
+                                }
+                                if ui.selectable_label(matches!(special, Color3DSource::Time), "Time").clicked() {
+                                    *color = Color3DSource::Time;
+                                    *changed = true;
+                                }
+                                if ui.selectable_label(matches!(special, Color3DSource::Constant(_)), "Constant 0").clicked() {
+                                    *color = Color3DSource::Constant(0.0);
+                                    *changed = true;
+                                }
+                                ui.small("Drop a trace onto this cell for scalar trace coloring");
+                            });
                         if ui
                             .small_button(ICON_DELETE.codepoint)
                             .on_hover_text("Use fixed series color")
@@ -867,6 +872,35 @@ Right-click for fixed/Z/time/constant coloring",
                 }
             }
         });
+
+        // The whole color cell is a drop target in every mode, including when
+        // a trace/mode combobox already occupies it. This both assigns the
+        // initial scalar trace and replaces an existing scalar trace.
+        let rect = allocated.response.rect;
+        if let Some(pointer) = ui.ctx().pointer_latest_pos() {
+            if drag_active && rect.contains(pointer) {
+                ui.painter().rect_filled(
+                    rect.shrink2(egui::Vec2::splat(1.0)),
+                    egui::CornerRadius::same(2),
+                    ui.visuals().selection.bg_fill,
+                );
+                ui.painter().text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "Drop color trace",
+                    egui::FontId::proportional(11.0),
+                    ui.visuals().strong_text_color(),
+                );
+                ui.ctx().request_repaint();
+                if let Some(payload) = global_dragging.as_ref() {
+                    if ui.input(|i| i.pointer.any_released()) {
+                        dropped = Some(payload.clone());
+                        *global_dragging = None;
+                    }
+                }
+            }
+        }
+
         if clear {
             *color = Color3DSource::Fixed;
             *changed = true;
@@ -876,11 +910,10 @@ Right-click for fixed/Z/time/constant coloring",
 
     /// Render the XYZ assignment rows as a real `egui_table`.
     ///
-    /// The table owns column sizing/alignment and virtualization. Assignment
-    /// cells, visibility, fixed color, labels, mode override, deletion,
-    /// drag-out and drop-in all live in the table itself. Right-clicking an
-    /// axis/color cell chooses non-trace sources; right-clicking the label
-    /// edits row-specific rendering limits.
+    /// The table owns column sizing/alignment, row drag reordering, fixed
+    /// color, geometry mode, assignment cells, and drop-in behavior. Rows are
+    /// created through the end drop zone and disappear when all assignment
+    /// cells are cleared, matching the time/XY assignment tables.
     fn render_xyz_scope_editor(
         ui: &mut Ui,
         scope: &mut ScopeData,
@@ -895,7 +928,7 @@ Right-click for fixed/Z/time/constant coloring",
         );
 
         let scope_id = scope.id;
-        let mut remove_series = None;
+        let mut reorder_request: Option<(usize, bool, usize)> = None;
         let mut pending_drop: Option<(usize, XyzCell, DragPayload)> = None;
 
         struct XyzTableDelegate<'a> {
@@ -905,8 +938,46 @@ Right-click for fixed/Z/time/constant coloring",
             traces: &'a TracesCollection,
             global_dragging: &'a mut Option<DragPayload>,
             pending_drop: &'a mut Option<(usize, XyzCell, DragPayload)>,
-            remove_series: &'a mut Option<usize>,
+            reorder_request: &'a mut Option<(usize, bool, usize)>,
             changed: &'a mut bool,
+        }
+
+        impl XyzTableDelegate<'_> {
+            fn drag_key(&self) -> egui::Id {
+                egui::Id::unique(("xyz_row_drag", self.scope_id))
+            }
+
+            fn begin_row_drag(&self, ui: &egui::Ui, row: usize) {
+                ui.ctx()
+                    .data_mut(|d| d.insert_persisted(self.drag_key(), row));
+                ui.output_mut(|o| o.cursor_icon = egui::CursorIcon::Grabbing);
+                ui.ctx().request_repaint();
+            }
+
+            fn maybe_reorder(&mut self, ui: &egui::Ui, row: usize) {
+                if self.reorder_request.is_some() {
+                    return;
+                }
+                let key = self.drag_key();
+                let source = ui
+                    .ctx()
+                    .data_mut(|d| d.get_persisted::<usize>(key))
+                    .unwrap_or(usize::MAX);
+                if source == usize::MAX || !ui.input(|i| i.pointer.any_released()) {
+                    return;
+                }
+                let Some(pointer) = ui.ctx().pointer_latest_pos() else {
+                    return;
+                };
+                let rect = ui.max_rect();
+                if rect.contains(pointer) {
+                    ui.ctx().data_mut(|d| d.insert_persisted(key, usize::MAX));
+                    if source != row {
+                        let insert_after = pointer.y > rect.center().y;
+                        *self.reorder_request = Some((row, insert_after, source));
+                    }
+                }
+            }
         }
 
         impl TableDelegate for XyzTableDelegate<'_> {
@@ -914,23 +985,22 @@ Right-click for fixed/Z/time/constant coloring",
                 // XY-time scopes hide the locked internal time column. Their
                 // two editable spatial columns are user-facing x/y even though
                 // they are stored in the Y/Z slots of the shared row model.
-                let logical_col = if self.xy_time_scope && cell.col_range.start >= 4 {
+                let logical_col = if self.xy_time_scope && cell.col_range.start >= 3 {
                     cell.col_range.start + 1
                 } else {
                     cell.col_range.start
                 };
                 let text = match logical_col {
                     2 => "Mode",
-                    3 => "Label",
-                    4 => "X",
-                    5 if self.xy_time_scope => "X",
-                    5 => "Y",
-                    6 if self.xy_time_scope => "Y",
-                    6 => "Z",
-                    7 => "Color",
+                    3 => "X",
+                    4 if self.xy_time_scope => "X",
+                    4 => "Y",
+                    5 if self.xy_time_scope => "Y",
+                    5 => "Z",
+                    6 => "Color",
                     _ => "",
                 };
-                if logical_col >= 4 {
+                if logical_col >= 3 {
                     ui.centered_and_justified(|ui| {
                         ui.strong(text);
                     });
@@ -949,9 +1019,10 @@ Right-click for fixed/Z/time/constant coloring",
                 if row >= self.series.len() {
                     return;
                 }
+                self.maybe_reorder(ui, row);
                 let drag_active = self.global_dragging.is_some();
                 let series = &mut self.series[row];
-                let logical_col = if self.xy_time_scope && cell.col_nr >= 4 {
+                let logical_col = if self.xy_time_scope && cell.col_nr >= 3 {
                     cell.col_nr + 1
                 } else {
                     cell.col_nr
@@ -959,55 +1030,74 @@ Right-click for fixed/Z/time/constant coloring",
                 match logical_col {
                     0 => {
                         ui.centered_and_justified(|ui| {
-                            if ui.checkbox(&mut series.visible, "").changed() {
-                                *self.changed = true;
+                            let resp = ui.add(
+                                egui::Label::new(ICON_DRAG_INDICATOR).sense(egui::Sense::drag()),
+                            );
+                            if resp.drag_started() || resp.dragged() {
+                                self.begin_row_drag(ui, row);
                             }
                         });
                     }
                     1 => {
                         ui.centered_and_justified(|ui| {
-                            if ui
-                                .color_edit_button_srgba(&mut series.look.color)
-                                .on_hover_text(
-                                    "Fixed series color (used when the color cell is empty)",
-                                )
-                                .changed()
-                            {
+                            let scalar_active = !matches!(series.color, Color3DSource::Fixed);
+                            let response = ui
+                                .add_enabled_ui(!scalar_active, |ui| {
+                                    ui.color_edit_button_srgba(&mut series.look.color)
+                                })
+                                .inner
+                                .on_hover_text(if scalar_active {
+                                    "Fixed color is inactive while scalar coloring is enabled"
+                                } else {
+                                    "Fixed series color (used when the color cell is empty)"
+                                });
+                            if response.changed() {
                                 *self.changed = true;
                             }
                         });
                     }
                     2 => {
-                        ui.centered_and_justified(|ui| {
-                            use crate::data::scene3d::XyzRowMode;
-                            let (text, tooltip) = match series.mode {
-                                XyzRowMode::Auto => ("A", "Automatic line/surface detection"),
-                                XyzRowMode::Line => ("L", "Forced line"),
-                                XyzRowMode::Surface => ("S", "Forced surface"),
-                            };
-                            if ui.small_button(text).on_hover_text(tooltip).clicked() {
-                                series.mode = match series.mode {
-                                    XyzRowMode::Auto => XyzRowMode::Line,
-                                    XyzRowMode::Line => XyzRowMode::Surface,
-                                    XyzRowMode::Surface => XyzRowMode::Auto,
-                                };
-                                *self.changed = true;
-                            }
-                        });
-                    }
-                    3 => {
-                        let width = ui.available_width().max(24.0);
-                        let response = ui
-                            .add(
-                                egui::TextEdit::singleline(&mut series.label)
-                                    .desired_width(width)
-                                    .hint_text("label"),
-                            )
-                            .on_hover_text("Row label; right-click for line width and max points");
-                        if response.changed() {
-                            *self.changed = true;
-                        }
-                        response.context_menu(|ui| {
+                        use crate::data::scene3d::XyzRowMode;
+                        let selected = match series.mode {
+                            XyzRowMode::Auto => "Auto",
+                            XyzRowMode::Line => "Line",
+                            XyzRowMode::Surface => "Surface",
+                        };
+                        let response =
+                            egui::ComboBox::from_id_salt(("xyz_row_mode", self.scope_id, row))
+                                .selected_text(selected)
+                                .width(ui.available_width().max(44.0))
+                                .show_ui(ui, |ui| {
+                                    let mut select = |mode, label, tip| {
+                                        if ui
+                                            .selectable_label(series.mode == mode, label)
+                                            .on_hover_text(tip)
+                                            .clicked()
+                                        {
+                                            series.mode = mode;
+                                            *self.changed = true;
+                                        }
+                                    };
+                                    select(
+                                        XyzRowMode::Auto,
+                                        "Auto",
+                                        "Infer line or surface from the assigned axes and traces",
+                                    );
+                                    select(
+                                        XyzRowMode::Line,
+                                        "Line",
+                                        "Force this row to render as a 3D line",
+                                    );
+                                    select(
+                                        XyzRowMode::Surface,
+                                        "Surface",
+                                        "Force this row to render as a 3D surface",
+                                    );
+                                });
+                        response.response.clone().on_hover_text(
+                            "Geometry mode: Auto infers line/surface; Line and Surface override detection",
+                        );
+                        response.response.context_menu(|ui| {
                             ui.label("Line width");
                             if ui
                                 .add(
@@ -1031,10 +1121,10 @@ Right-click for fixed/Z/time/constant coloring",
                             }
                         });
                     }
-                    4..=6 => {
-                        let (cell_kind, salt, axis) = match cell.col_nr {
-                            4 => (XyzCell::X, "x", &mut series.x),
-                            5 => (XyzCell::Y, "y", &mut series.y),
+                    3..=5 => {
+                        let (cell_kind, salt, axis) = match logical_col {
+                            3 => (XyzCell::X, "x", &mut series.x),
+                            4 => (XyzCell::Y, "y", &mut series.y),
                             _ => (XyzCell::Z, "z", &mut series.z),
                         };
                         let locked_time = self.xy_time_scope && cell_kind == XyzCell::X;
@@ -1062,7 +1152,7 @@ Right-click for fixed/Z/time/constant coloring",
                             *self.pending_drop = Some((row, cell_kind, payload));
                         }
                     }
-                    7 => {
+                    6 => {
                         if let Some(payload) = ScopeSettingsUiPanel::render_xyz_color_cell(
                             ui,
                             ("xyz_cell", self.scope_id, row, "color"),
@@ -1076,17 +1166,6 @@ Right-click for fixed/Z/time/constant coloring",
                         ) {
                             *self.pending_drop = Some((row, XyzCell::Color, payload));
                         }
-                    }
-                    8 => {
-                        ui.centered_and_justified(|ui| {
-                            if ui
-                                .small_button(ICON_DELETE.codepoint)
-                                .on_hover_text("Remove this XYZ series")
-                                .clicked()
-                            {
-                                *self.remove_series = Some(row);
-                            }
-                        });
                     }
                     _ => {}
                 }
@@ -1106,33 +1185,29 @@ Right-click for fixed/Z/time/constant coloring",
                 traces: traces_collection,
                 global_dragging,
                 pending_drop: &mut pending_drop,
-                remove_series: &mut remove_series,
+                reorder_request: &mut reorder_request,
                 changed: scope_changed,
             };
             let mut columns = vec![
-                egui_table::Column::new(24.0)
-                    .range(egui::Rangef::new(22.0, 30.0))
+                egui_table::Column::new(22.0)
+                    .range(egui::Rangef::new(20.0, 26.0))
                     .resizable(false),
                 egui_table::Column::new(30.0)
                     .range(egui::Rangef::new(28.0, 42.0))
                     .resizable(false),
-                egui_table::Column::new(30.0)
-                    .range(egui::Rangef::new(28.0, 44.0))
+                egui_table::Column::new(58.0)
+                    .range(egui::Rangef::new(50.0, 76.0))
                     .resizable(false),
-                egui_table::Column::new(72.0).range(egui::Rangef::new(48.0, 140.0)),
                 egui_table::Column::new(94.0).range(egui::Rangef::new(58.0, 240.0)),
                 egui_table::Column::new(94.0).range(egui::Rangef::new(58.0, 240.0)),
                 egui_table::Column::new(94.0).range(egui::Rangef::new(58.0, 240.0)),
                 egui_table::Column::new(94.0).range(egui::Rangef::new(58.0, 240.0)),
-                egui_table::Column::new(28.0)
-                    .range(egui::Rangef::new(26.0, 34.0))
-                    .resizable(false),
             ];
             if scope.scope_type.is_xy_time() {
                 // Hide the locked internal time-X column. Logical column
                 // translation in the delegate maps the remaining editable
                 // cells to user-facing x/y/color.
-                columns.remove(4);
+                columns.remove(3);
             }
             let content_h = 24.0 + row_count as f32 * 22.0 + 4.0;
             let table_h = content_h.clamp(48.0, 280.0);
@@ -1153,29 +1228,25 @@ Right-click for fixed/Z/time/constant coloring",
                 .headers(vec![EgHeaderRow::new(24.0)])
                 .show(&mut table_ui, &mut delegate);
         }
-
-        if let Some(idx) = remove_series {
-            scope.xyz_series.remove(idx);
-            *scope_changed = true;
+        if ui.input(|i| i.pointer.any_released()) {
+            ui.ctx().data_mut(|d| {
+                d.insert_persisted(egui::Id::unique(("xyz_row_drag", scope_id)), usize::MAX)
+            });
         }
 
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .button("Add row")
-                .on_hover_text("Add one generic 3D row; assign traces or right-click axis cells for time/index/constants")
-                .clicked()
-            {
-                let mut series = XyzSeriesBinding {
-                    look: TraceLook::new(scope.xyz_series.len()),
-                    ..Default::default()
-                };
-                if scope.scope_type.is_xy_time() {
-                    series.x = Axis3DSource::Time;
+        if let Some((target, insert_after, source)) = reorder_request {
+            if source < scope.xyz_series.len() {
+                let row = scope.xyz_series.remove(source);
+                let mut insertion = target + usize::from(insert_after);
+                if source < insertion {
+                    insertion = insertion.saturating_sub(1);
                 }
-                scope.xyz_series.push(series);
+                scope
+                    .xyz_series
+                    .insert(insertion.min(scope.xyz_series.len()), row);
                 *scope_changed = true;
             }
-        });
+        }
 
         if let Some(payload) = Self::render_drop_slot(
             ui,
@@ -1195,7 +1266,12 @@ Right-click for fixed/Z/time/constant coloring",
 
         let mut dropped_payload = None;
         if let Some((idx, cell, payload)) = pending_drop {
-            dropped_payload = Some((idx, payload.clone()));
+            // Color assignment is a secondary role and uses copy semantics even
+            // when the payload originated in another scope. Geometry drops keep
+            // the normal cross-scope move semantics.
+            if cell != XyzCell::Color {
+                dropped_payload = Some((idx, payload.clone()));
+            }
             let target_row = idx.min(scope.xyz_series.len());
             Self::apply_xyz_drop(
                 &mut scope.xyz_series,
@@ -1205,6 +1281,17 @@ Right-click for fixed/Z/time/constant coloring",
                 traces_collection,
                 scope.scope_type.is_xy_time(),
             );
+            *scope_changed = true;
+        }
+
+        // Like XY rows, an XYZ row disappears once every assignment cell has
+        // been cleared. Rows are created by the end drop zone rather than by
+        // a separate Add Row button.
+        let before_len = scope.xyz_series.len();
+        scope
+            .xyz_series
+            .retain(|series| !Self::xyz_binding_is_empty(series));
+        if scope.xyz_series.len() != before_len {
             *scope_changed = true;
         }
 
@@ -1652,6 +1739,7 @@ Right-click for fixed/Z/time/constant coloring",
         let mut sel_click: Option<(TraceRef, usize, egui::Modifiers)> = None;
         let mut open_editor_request: Option<usize> = None;
         let mut reorder_request: Option<(usize, bool, DragPayload)> = None;
+        let mut ui_changed = false;
 
         struct TimeTableDelegate<'a> {
             rows: &'a mut Vec<Option<TraceRef>>,
@@ -1668,6 +1756,7 @@ Right-click for fixed/Z/time/constant coloring",
             sel_click: &'a mut Option<(TraceRef, usize, egui::Modifiers)>,
             open_editor_request: &'a mut Option<usize>,
             reorder_request: &'a mut Option<(usize, bool, DragPayload)>,
+            ui_changed: &'a mut bool,
         }
 
         impl TimeTableDelegate<'_> {
@@ -1760,16 +1849,22 @@ Right-click for fixed/Z/time/constant coloring",
                     }
                     (1, Some(trace)) => {
                         ui.centered_and_justified(|ui| {
+                            let scalar_active = self
+                                .time_colors
+                                .as_deref()
+                                .and_then(|colors| colors.get(&trace))
+                                .is_some_and(|source| !matches!(source, Color3DSource::Fixed));
                             let mut color = self
                                 .traces_collection
                                 .get_trace(&trace)
                                 .map(|tr| tr.look.color)
                                 .unwrap_or(Color32::WHITE);
-                            if ui
-                                .color_edit_button_srgba(&mut color)
-                                .on_hover_text("Change color")
-                                .changed()
-                            {
+                            let response = ui
+                                .add_enabled_ui(!scalar_active, |ui| {
+                                    ui.color_edit_button_srgba(&mut color)
+                                })
+                                .inner;
+                            if response.changed() {
                                 let targets: Vec<TraceRef> = if self.selection.traces.len() > 1
                                     && self.selection.traces.contains(&trace)
                                 {
@@ -1840,7 +1935,7 @@ Right-click for fixed/Z/time/constant coloring",
                             self.global_dragging,
                             drag_active,
                             self.traces_collection,
-                            &mut false,
+                            self.ui_changed,
                         ) {
                             if let Some(trace) = payload.trace_refs().first() {
                                 *color_src = Color3DSource::Trace(trace.clone());
@@ -1906,6 +2001,7 @@ Right-click for fixed/Z/time/constant coloring",
                     sel_click: &mut sel_click,
                     open_editor_request: &mut open_editor_request,
                     reorder_request: &mut reorder_request,
+                    ui_changed: &mut ui_changed,
                 };
                 let columns = vec![
                     egui_table::Column::new(22.0)
@@ -2019,7 +2115,7 @@ Right-click for fixed/Z/time/constant coloring",
             selection.clear();
         }
 
-        (*traces != before, dropped_payload)
+        (*traces != before || ui_changed, dropped_payload)
     }
 
     /// Look for a newly-created pair slot from the dropped trace's own look.
@@ -2216,6 +2312,7 @@ Right-click for fixed/Z/time/constant coloring",
         let mut removed_x: HashSet<TraceRef> = HashSet::new();
         let mut removed_y: HashSet<TraceRef> = HashSet::new();
         let mut reorder_request: Option<(usize, bool, DragPayload)> = None;
+        let mut ui_changed = false;
 
         struct PairTableDelegate<'a> {
             scope_id: usize,
@@ -2236,6 +2333,7 @@ Right-click for fixed/Z/time/constant coloring",
             removed_x: &'a mut HashSet<TraceRef>,
             removed_y: &'a mut HashSet<TraceRef>,
             reorder_request: &'a mut Option<(usize, bool, DragPayload)>,
+            ui_changed: &'a mut bool,
         }
 
         impl PairTableDelegate<'_> {
@@ -2429,8 +2527,20 @@ Right-click for fixed/Z/time/constant coloring",
                     1 => {
                         ui.centered_and_justified(|ui| {
                             let pair = &mut self.pairs[row];
-                            ui.color_edit_button_srgba(&mut pair.2.color)
-                                .on_hover_text("Change pair color");
+                            let scalar_active = !matches!(pair.3, Color3DSource::Fixed);
+                            let response = ui
+                                .add_enabled_ui(!scalar_active, |ui| {
+                                    ui.color_edit_button_srgba(&mut pair.2.color)
+                                })
+                                .inner;
+                            if response.changed() {
+                                *self.ui_changed = true;
+                            }
+                            response.on_hover_text(if scalar_active {
+                                "Fixed color is inactive while scalar coloring is enabled"
+                            } else {
+                                "Change pair color"
+                            });
                         });
                     }
                     2 => {
@@ -2453,7 +2563,6 @@ Right-click for fixed/Z/time/constant coloring",
                     5 => {
                         let drag_active = self.global_dragging.is_some();
                         let color_src = &mut self.pairs[row].3;
-                        let mut changed = false;
                         if let Some(payload) = ScopeSettingsUiPanel::render_xyz_color_cell(
                             ui,
                             ("xy_color_cell", self.scope_id, row),
@@ -2463,7 +2572,7 @@ Right-click for fixed/Z/time/constant coloring",
                             self.global_dragging,
                             drag_active,
                             self.traces_collection,
-                            &mut changed,
+                            self.ui_changed,
                         ) {
                             if let Some(trace) = payload.trace_refs().first() {
                                 *color_src = Color3DSource::Trace(trace.clone());
@@ -2500,6 +2609,7 @@ Right-click for fixed/Z/time/constant coloring",
                         removed_x: &mut removed_x,
                         removed_y: &mut removed_y,
                         reorder_request: &mut reorder_request,
+                        ui_changed: &mut ui_changed,
                     };
                     let columns = vec![
                         egui_table::Column::new(22.0)
@@ -2676,7 +2786,7 @@ Right-click for fixed/Z/time/constant coloring",
             .iter()
             .map(|(x, y, _, _)| (x.clone(), y.clone()))
             .collect();
-        (after != before, dropped_payload)
+        (after != before || ui_changed, dropped_payload)
     }
 
     /// Slim one-line rendering for a collapsed scope: expand toggle, name,
@@ -3125,7 +3235,7 @@ mod tests {
     }
 
     #[test]
-    fn xyz_drop_moves_trace_out_of_old_cell() {
+    fn xyz_color_drop_preserves_geometry_role() {
         let mut series = vec![
             XyzSeriesBinding::xyz_traces("a", "b", "c"),
             XyzSeriesBinding::xyz_traces("x", "y", "z"),
@@ -3141,7 +3251,7 @@ mod tests {
         );
 
         assert!(matches!(&series[0].color, Color3DSource::Trace(t) if t == &tref("x")));
-        assert!(matches!(series[1].x, Axis3DSource::None));
+        assert!(matches!(&series[1].x, Axis3DSource::Trace(t) if t == &tref("x")));
         assert!(matches!(&series[1].y, Axis3DSource::Trace(t) if t == &tref("y")));
     }
 
@@ -3239,5 +3349,24 @@ mod tests {
         // Ctrl+Shift-click adds the range to the selection.
         sel.select_range(key, &tref("b"), &ordered, true);
         assert_eq!(sel.traces, set(&["a", "b", "c", "d"]));
+    }
+    #[test]
+    fn xyz_color_assignment_does_not_clear_geometry_binding() {
+        let mut series = vec![XyzSeriesBinding {
+            z: Axis3DSource::Trace(tref("z")),
+            ..Default::default()
+        }];
+        let traces = TracesCollection::default();
+        ScopeSettingsUiPanel::apply_xyz_drop(
+            &mut series,
+            0,
+            XyzCell::Color,
+            &trace_payload(&["z"]),
+            &traces,
+            false,
+        );
+
+        assert!(matches!(&series[0].z, Axis3DSource::Trace(t) if t == &tref("z")));
+        assert!(matches!(&series[0].color, Color3DSource::Trace(t) if t == &tref("z")));
     }
 }

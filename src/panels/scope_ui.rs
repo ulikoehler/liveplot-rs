@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::data::density_render::paint_density;
 use crate::data::scene3d::{normalize_color_value, sample_colormap, Color3DSource};
+use crate::data::scope::compose_spatial_temporal_points;
 use crate::data::scope::AxisType;
 use crate::data::scope::LegendPosition;
 use crate::data::scope::ScopeData;
@@ -2126,10 +2127,38 @@ impl ScopePanel {
                     let y_axis_name = TraceRef::new("y");
                     let x_key = x_name.as_ref().unwrap_or(&x_axis_name);
                     let y_key = y_name.as_ref().unwrap_or(&y_axis_name);
+                    let label_info = y_name
+                        .as_ref()
+                        .and_then(|name| traces.get_trace(name))
+                        .or_else(|| x_name.as_ref().and_then(|name| traces.get_trace(name)))
+                        .map(|tr| tr.info.as_str())
+                        .unwrap_or("");
+                    let legend_label = xy_pair_legend_label(
+                        self.data.show_info_in_legend,
+                        traces,
+                        x_key,
+                        y_key,
+                        label_info,
+                    );
+                    let pair_id = crate::panels::scope_legend::xy_pair_item_id(x_key, y_key);
+                    legend_entries.push(crate::panels::scope_legend::LegendEntryData {
+                        id: pair_id,
+                        label: legend_label.clone(),
+                        color: pair_look.color,
+                        member_ids: Vec::new(),
+                        parent: None,
+                    });
+                    let member_visible = |name: &Option<TraceRef>| {
+                        name.as_ref().is_none_or(|name| {
+                            traces.get_trace(name).is_none_or(|tr| tr.look.visible)
+                        })
+                    };
+                    if !pair_look.visible || !member_visible(&x_name) || !member_visible(&y_name) {
+                        continue;
+                    }
                     let mut derived: Vec<[f64; 2]> = Vec::new();
                     let mut raw_times: Vec<f64> = Vec::new();
                     let mut raw_values: Vec<f64> = Vec::new();
-                    let mut info_text = String::new();
 
                     let x_transform = |x_lin: f64| {
                         if self.data.x_axis.log_scale {
@@ -2206,28 +2235,74 @@ impl ScopePanel {
                             let (Some(x_pts), Some(y_pts)) = (x_pts, y_pts) else {
                                 continue;
                             };
-                            info_text = y_tr.info.clone();
-                            let mut i = 0usize;
-                            let mut j = 0usize;
-                            while i < x_pts.len() && j < y_pts.len() {
-                                let tx = x_pts[i][0];
-                                let ty = y_pts[j][0];
-                                let dt = tx - ty;
-                                if dt.abs() <= tol {
+                            let x_dep = traces
+                                .axis_dependencies
+                                .get(x_name)
+                                .copied()
+                                .unwrap_or_default();
+                            let y_dep = traces
+                                .axis_dependencies
+                                .get(y_name)
+                                .copied()
+                                .unwrap_or_default();
+                            let x_spatial = crate::data::scope::spatial_only_axis_dependency(x_dep);
+                            let y_spatial = crate::data::scope::spatial_only_axis_dependency(y_dep);
+                            if x_spatial != y_spatial {
+                                // Compose a spatial-axis lookup curve with the current value
+                                // of the time-dependent channel. This makes rows such as
+                                // X=f(x), Y=g(t) produce the moving point (f(g(t)), g(t))
+                                // instead of attempting to join an axis coordinate with a
+                                // timestamp (which almost never overlaps numerically).
+                                let (
+                                    function_pts,
+                                    temporal_pts,
+                                    function_offset,
+                                    temporal_offset,
+                                    function_is_x,
+                                ) = if x_spatial {
+                                    (x_pts, y_pts, x_tr.offset, y_tr.offset, true)
+                                } else {
+                                    (y_pts, x_pts, y_tr.offset, x_tr.offset, false)
+                                };
+                                for ([x, y], time) in compose_spatial_temporal_points(
+                                    function_pts,
+                                    temporal_pts,
+                                    function_offset,
+                                    temporal_offset,
+                                    function_is_x,
+                                ) {
                                     push_point(
                                         &mut derived,
                                         &mut raw_times,
                                         &mut raw_values,
-                                        x_pts[i][1] + x_tr.offset,
-                                        y_pts[j][1] + y_tr.offset,
-                                        tx,
+                                        x,
+                                        y,
+                                        time,
                                     );
-                                    i += 1;
-                                    j += 1;
-                                } else if dt < 0.0 {
-                                    i += 1;
-                                } else {
-                                    j += 1;
+                                }
+                            } else {
+                                let mut i = 0usize;
+                                let mut j = 0usize;
+                                while i < x_pts.len() && j < y_pts.len() {
+                                    let tx = x_pts[i][0];
+                                    let ty = y_pts[j][0];
+                                    let dt = tx - ty;
+                                    if dt.abs() <= tol {
+                                        push_point(
+                                            &mut derived,
+                                            &mut raw_times,
+                                            &mut raw_values,
+                                            x_pts[i][1] + x_tr.offset,
+                                            y_pts[j][1] + y_tr.offset,
+                                            tx,
+                                        );
+                                        i += 1;
+                                        j += 1;
+                                    } else if dt < 0.0 {
+                                        i += 1;
+                                    } else {
+                                        j += 1;
+                                    }
                                 }
                             }
                         }
@@ -2242,7 +2317,6 @@ impl ScopePanel {
                             if y_pts.is_empty() {
                                 continue;
                             }
-                            info_text = y_tr.info.clone();
                             let dep = traces
                                 .axis_dependencies
                                 .get(y_name)
@@ -2327,7 +2401,6 @@ impl ScopePanel {
                             if x_pts.is_empty() {
                                 continue;
                             }
-                            info_text = x_tr.info.clone();
                             let dep = traces
                                 .axis_dependencies
                                 .get(x_name)
@@ -2441,23 +2514,8 @@ impl ScopePanel {
                     let mut width: f32 = pair_look.width.max(0.1);
                     let style = pair_look.style;
 
-                    let legend_label = xy_pair_legend_label(
-                        self.data.show_info_in_legend,
-                        traces,
-                        x_key,
-                        y_key,
-                        &info_text,
-                    );
-                    // Canonical item id, independent of display aliases.
-                    let pair_id = crate::panels::scope_legend::xy_pair_item_id(x_key, y_key);
-                    legend_entries.push(crate::panels::scope_legend::LegendEntryData {
-                        id: pair_id,
-                        label: legend_label.clone(),
-                        color: pair_look.color,
-                        member_ids: Vec::new(),
-                        parent: None,
-                    });
-
+                    // Canonical item id and legend entry were emitted before
+                    // geometry generation so hidden/empty rows remain reactivatable.
                     if let Some(hov) = &traces.hover_trace {
                         // Hover on either trace highlights this pair.
                         let is_pair_hover = x_name.as_ref().is_some_and(|name| hov.contains(name))
@@ -2476,6 +2534,18 @@ impl ScopePanel {
 
                     if !volcano_ok {
                         if !scalar_values.is_empty() || self.data.x_axis.fade_seconds > 0.0 {
+                            // Scalar/age-colored rows are painted as a custom mesh,
+                            // but egui_plot only auto-fits and hit-tests real plot
+                            // items. Add the same geometry as a transparent item so
+                            // the row does not vanish or collapse the axes.
+                            plot_ui.line(
+                                Line::new(legend_label.clone(), derived.clone())
+                                    .id(pair_id)
+                                    .name(legend_label.clone())
+                                    .color(Color32::TRANSPARENT)
+                                    .width(width)
+                                    .style(style),
+                            );
                             paint_scalar_polyline(
                                 plot_ui,
                                 &derived,
@@ -2548,6 +2618,7 @@ impl ScopePanel {
                             tr.info.clone(),
                             tr.look.brightness_gain,
                             tr.look.highlight_newest_point,
+                            tr.look.visible,
                         ),
                         None => continue,
                     };
@@ -2563,7 +2634,24 @@ impl ScopePanel {
                         info,
                         brightness_gain,
                         highlight_newest,
+                        trace_visible,
                     ) = trace_info;
+
+                    if !trace_visible {
+                        legend_entries.push(crate::panels::scope_legend::LegendEntryData {
+                            id: crate::panels::scope_legend::trace_item_id(name),
+                            label: trace_legend_label(
+                                self.data.show_info_in_legend,
+                                traces,
+                                name,
+                                &info,
+                            ),
+                            color: base_color,
+                            member_ids: Vec::new(),
+                            parent: None,
+                        });
+                        continue;
+                    }
 
                     // Density splatting: paint density grid directly, skip line drawing
                     if render_mode == RenderMode::DensitySplatting {
@@ -2775,6 +2863,10 @@ impl ScopePanel {
                     });
                     if !volcano_ok {
                         if !scalar_values.is_empty() || self.data.x_axis.fade_seconds > 0.0 {
+                            // Keep an invisible real plot item for egui_plot's
+                            // auto-fit/input machinery; the visible per-point
+                            // colors are supplied by the mesh below.
+                            plot_ui.line(line.color(Color32::TRANSPARENT));
                             paint_scalar_polyline(
                                 plot_ui,
                                 &pts_vec,
@@ -3190,16 +3282,18 @@ impl ScopePanel {
                     .unwrap_or_else(|| self.data.legend_hidden_items.clone());
             if self.data.scope_type == ScopeType::XYScope && !self.data.xy_pairs.is_empty() {
                 for (x_name, y_name, pair_look, _pair_color) in self.data.xy_pairs.iter_mut() {
-                    let (Some(x_name), Some(y_name)) = (x_name.as_ref(), y_name.as_ref()) else {
-                        continue;
+                    let x_axis_name = TraceRef::new("x");
+                    let y_axis_name = TraceRef::new("y");
+                    let x_key = x_name.as_ref().unwrap_or(&x_axis_name);
+                    let y_key = y_name.as_ref().unwrap_or(&y_axis_name);
+                    let member_visible = |name: &Option<TraceRef>| {
+                        name.as_ref().is_none_or(|name| {
+                            traces.get_trace(name).is_none_or(|tr| tr.look.visible)
+                        })
                     };
-                    let (Some(x_tr), Some(y_tr)) =
-                        (traces.get_trace(x_name), traces.get_trace(y_name))
-                    else {
-                        continue;
-                    };
-                    let id = crate::panels::scope_legend::xy_pair_item_id(x_name, y_name);
-                    let was_visible = pair_look.visible && x_tr.look.visible && y_tr.look.visible;
+                    let id = crate::panels::scope_legend::xy_pair_item_id(x_key, y_key);
+                    let was_visible =
+                        pair_look.visible && member_visible(x_name) && member_visible(y_name);
                     let now_visible = !hidden.contains(&id);
                     if was_visible != now_visible {
                         pair_look.visible = now_visible;
@@ -3678,4 +3772,20 @@ fn volcano_nearest(
     };
     let tip = best_pt.map(|(_, p, l, _)| (p, l));
     VolcanoNear { tip, names }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spatial_temporal_composition_evaluates_lookup_at_time_values() {
+        let function = std::collections::VecDeque::from([[0.0, 0.0], [1.0, 2.0], [2.0, 4.0]]);
+        let temporal = std::collections::VecDeque::from([[10.0, 0.5], [11.0, 1.5]]);
+        let out = compose_spatial_temporal_points(&function, &temporal, 0.0, 0.0, true);
+        assert_eq!(out, vec![([1.0, 0.5], 10.0), ([3.0, 1.5], 11.0)]);
+
+        let out_y = compose_spatial_temporal_points(&function, &temporal, 0.0, 0.0, false);
+        assert_eq!(out_y, vec![([0.5, 1.0], 10.0), ([1.5, 3.0], 11.0)]);
+    }
 }

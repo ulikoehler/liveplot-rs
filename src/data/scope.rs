@@ -6,6 +6,70 @@ use crate::data::traces::{TraceRef, TracesCollection};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
+pub(crate) fn interpolate_series_value(
+    points: &std::collections::VecDeque<[f64; 2]>,
+    x: f64,
+) -> Option<f64> {
+    if points.is_empty() || !x.is_finite() {
+        return None;
+    }
+    if x < points.front()?[0] || x > points.back()?[0] {
+        return None;
+    }
+    let mut lo = 0usize;
+    let mut hi = points.len();
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if points.get(mid)?[0] < x {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let p1 = *points.get(lo)?;
+    if (p1[0] - x).abs() <= 1e-12 {
+        return p1[1].is_finite().then_some(p1[1]);
+    }
+    let p0 = *points.get(lo.checked_sub(1)?)?;
+    if !(p0[0].is_finite() && p0[1].is_finite() && p1[0].is_finite() && p1[1].is_finite()) {
+        return None;
+    }
+    let span = p1[0] - p0[0];
+    if span.abs() <= f64::EPSILON {
+        return Some(p1[1]);
+    }
+    let a = ((x - p0[0]) / span).clamp(0.0, 1.0);
+    Some(p0[1] + (p1[1] - p0[1]) * a)
+}
+
+pub(crate) fn compose_spatial_temporal_points(
+    function_pts: &std::collections::VecDeque<[f64; 2]>,
+    temporal_pts: &std::collections::VecDeque<[f64; 2]>,
+    function_offset: f64,
+    temporal_offset: f64,
+    function_is_x: bool,
+) -> Vec<([f64; 2], f64)> {
+    let mut out = Vec::new();
+    for p in temporal_pts.iter() {
+        let input = p[1] + temporal_offset;
+        let Some(mut value) = interpolate_series_value(function_pts, input) else {
+            continue;
+        };
+        value += function_offset;
+        let point = if function_is_x {
+            [value, input]
+        } else {
+            [input, value]
+        };
+        out.push((point, p[0]));
+    }
+    out
+}
+
+pub(crate) fn spatial_only_axis_dependency(dep: crate::data::math::AxisDependency) -> bool {
+    (dep.x || dep.y || dep.z) && !dep.t && !dep.time_variable && !dep.streaming_data
+}
+
 /// Formatting options for the x-value (time) shown in point labels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TimeFormat {
@@ -912,6 +976,45 @@ impl ScopeData {
                     continue;
                 };
 
+                let x_dep = traces
+                    .axis_dependencies
+                    .get(x_name)
+                    .copied()
+                    .unwrap_or_default();
+                let y_dep = traces
+                    .axis_dependencies
+                    .get(y_name)
+                    .copied()
+                    .unwrap_or_default();
+                let x_spatial = spatial_only_axis_dependency(x_dep);
+                let y_spatial = spatial_only_axis_dependency(y_dep);
+                if x_spatial != y_spatial {
+                    let (
+                        function_pts,
+                        temporal_pts,
+                        function_offset,
+                        temporal_offset,
+                        function_is_x,
+                    ) = if x_spatial {
+                        (x_pts, y_pts, x_tr.offset, y_tr.offset, true)
+                    } else {
+                        (y_pts, x_pts, y_tr.offset, x_tr.offset, false)
+                    };
+                    for ([x, _], _) in compose_spatial_temporal_points(
+                        function_pts,
+                        temporal_pts,
+                        function_offset,
+                        temporal_offset,
+                        function_is_x,
+                    ) {
+                        if x.is_finite() {
+                            min_x = min_x.min(x);
+                            max_x = max_x.max(x);
+                        }
+                    }
+                    continue;
+                }
+
                 let mut i = 0usize;
                 let mut j = 0usize;
                 while i < x_pts.len() && j < y_pts.len() {
@@ -1046,6 +1149,45 @@ impl ScopeData {
                 let (Some(x_pts), Some(y_pts)) = (x_pts, y_pts) else {
                     continue;
                 };
+
+                let x_dep = traces
+                    .axis_dependencies
+                    .get(x_name)
+                    .copied()
+                    .unwrap_or_default();
+                let y_dep = traces
+                    .axis_dependencies
+                    .get(y_name)
+                    .copied()
+                    .unwrap_or_default();
+                let x_spatial = spatial_only_axis_dependency(x_dep);
+                let y_spatial = spatial_only_axis_dependency(y_dep);
+                if x_spatial != y_spatial {
+                    let (
+                        function_pts,
+                        temporal_pts,
+                        function_offset,
+                        temporal_offset,
+                        function_is_x,
+                    ) = if x_spatial {
+                        (x_pts, y_pts, x_tr.offset, y_tr.offset, true)
+                    } else {
+                        (y_pts, x_pts, y_tr.offset, x_tr.offset, false)
+                    };
+                    for ([_, y], _) in compose_spatial_temporal_points(
+                        function_pts,
+                        temporal_pts,
+                        function_offset,
+                        temporal_offset,
+                        function_is_x,
+                    ) {
+                        if y.is_finite() {
+                            min_y = min_y.min(y);
+                            max_y = max_y.max(y);
+                        }
+                    }
+                    continue;
+                }
 
                 let mut i = 0usize;
                 let mut j = 0usize;
@@ -1427,6 +1569,79 @@ impl ScopeData {
 mod tests {
     use super::*;
     use crate::data::scene3d::{Color3DSource, XyzSeriesBinding};
+
+    #[test]
+    fn xy_fit_includes_spatial_temporal_composition() {
+        let mut traces = TracesCollection::default();
+        let fx = traces.get_trace_or_new(&TraceRef::new("f_x"));
+        for p in [[0.0, 0.0], [1.0, 2.0], [2.0, 4.0]] {
+            fx.live_push(p);
+        }
+        let g = traces.get_trace_or_new(&TraceRef::new("g"));
+        for p in [[10.0, 0.5], [11.0, 1.5]] {
+            g.live_push(p);
+        }
+        traces.axis_dependencies.insert(
+            TraceRef::new("f_x"),
+            crate::data::math::AxisDependency {
+                x: true,
+                ..Default::default()
+            },
+        );
+
+        let mut scope = ScopeData {
+            scope_type: ScopeType::XYScope,
+            ..Default::default()
+        };
+        scope.xy_pairs.push((
+            Some(TraceRef::new("f_x")),
+            Some(TraceRef::new("g")),
+            TraceLook::default(),
+            Color3DSource::Fixed,
+        ));
+        scope.fit_x_bounds(&traces, false);
+        scope.fit_y_bounds(&traces, false);
+        assert_eq!(scope.x_axis.bounds, (1.0, 3.0));
+        assert_eq!(scope.y_axis.bounds, (0.5, 1.5));
+    }
+
+    #[test]
+    fn xy_fit_includes_cross_assigned_spatial_temporal_composition() {
+        let mut traces = TracesCollection::default();
+        let fx = traces.get_trace_or_new(&TraceRef::new("f_x"));
+        for p in [[0.0, 0.0], [1.0, 2.0], [2.0, 4.0]] {
+            fx.live_push(p);
+        }
+        let g = traces.get_trace_or_new(&TraceRef::new("g"));
+        for p in [[10.0, 0.5], [11.0, 1.5]] {
+            g.live_push(p);
+        }
+        traces.axis_dependencies.insert(
+            TraceRef::new("f_x"),
+            crate::data::math::AxisDependency {
+                x: true,
+                ..Default::default()
+            },
+        );
+
+        let mut scope = ScopeData {
+            scope_type: ScopeType::XYScope,
+            ..Default::default()
+        };
+        // The spatial lookup trace is assigned to Y even though it depends on
+        // the global x axis. Spatial-ness is a property of the trace, not of
+        // the cell it happens to be assigned to.
+        scope.xy_pairs.push((
+            Some(TraceRef::new("g")),
+            Some(TraceRef::new("f_x")),
+            TraceLook::default(),
+            Color3DSource::Fixed,
+        ));
+        scope.fit_x_bounds(&traces, false);
+        scope.fit_y_bounds(&traces, false);
+        assert_eq!(scope.x_axis.bounds, (0.5, 1.5));
+        assert_eq!(scope.y_axis.bounds, (1.0, 3.0));
+    }
 
     #[test]
     fn xyz_momentary_fit_writes_bounds_without_enabling_autofit() {

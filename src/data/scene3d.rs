@@ -326,7 +326,11 @@ fn eval_axis(
     samplers: &mut [(TraceRef, TraceSampler<'_>)],
 ) -> f64 {
     match src {
-        Axis3DSource::None => f64::NAN,
+        // In scalar streaming rows an unbound spatial cell falls back to a zero coordinate.
+        // Independent-axis math surfaces are constructed before this fallback;
+        // without it, a row containing only one ordinary scalar trace would
+        // silently produce no geometry at all.
+        Axis3DSource::None => 0.0,
         Axis3DSource::Trace(name) => samplers
             .iter_mut()
             .find(|(n, _)| n == name)
@@ -2431,6 +2435,23 @@ mod tests {
         assert_eq!(surface.positions[0], [100.0, 10.0, 110.0]);
         assert_eq!(surface.positions[1], [100.0, 11.0, 111.0]);
         assert_eq!(surface.positions[2], [101.0, 10.0, 210.0]);
+    }
+
+    #[test]
+    fn scalar_z_only_row_produces_visible_zero_xy_line() {
+        let mut traces = TracesCollection::default();
+        add_trace(&mut traces, "z", &[[1.0, 2.0], [2.0, 4.0]]);
+        let binding = XyzSeriesBinding {
+            z: Axis3DSource::Trace(TraceRef::new("z")),
+            ..Default::default()
+        };
+        let scene = build_scene(&[binding], &traces, false);
+        assert_eq!(scene.lines.len(), 1);
+        assert_eq!(
+            scene.lines[0].positions,
+            vec![[0.0, 0.0, 2.0], [0.0, 0.0, 4.0]]
+        );
+        assert_eq!(scene.lines[0].time_values, vec![1.0, 2.0]);
     }
 
     #[test]
